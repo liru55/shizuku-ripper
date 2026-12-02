@@ -609,3 +609,152 @@ mod tests {
         assert_eq!(texts, vec!["Album".to_string(), "T1".to_string()]);
     }
 }
+
+// ---------- MusicBrainz への登録 ----------
+
+/// cdtoc/attach 用の TOC 文字列 ("1 曲数 リードアウト 各トラックの開始フレーム")
+pub fn cdtoc_param(tracks: &[CdTrack]) -> Option<String> {
+    let first = tracks.first()?;
+    if first.leadout == 0 {
+        return None;
+    }
+    let mut parts = vec!["1".to_string(), tracks.len().to_string(), first.leadout.to_string()];
+    for track in tracks {
+        parts.push(track.lba.to_string());
+    }
+    Some(parts.join(" "))
+}
+
+/// Disc ID を既存リリースへ紐付ける / 新規リリースを始めるための公式フロー URL。
+/// Picard の「Submit disc ID」と同じ入口。
+pub fn attach_url(tracks: &[CdTrack]) -> Option<String> {
+    let toc = cdtoc_param(tracks)?;
+    Some(format!(
+        "https://musicbrainz.org/cdtoc/attach?toc={}",
+        toc.replace(' ', "%20")
+    ))
+}
+
+/// Disc ID の情報ページ URL
+pub fn cdtoc_page_url(tracks: &[CdTrack]) -> Option<String> {
+    let id = musicbrainz_disc_id(tracks)?;
+    Some(format!("https://musicbrainz.org/cdtoc/{id}"))
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// 新規リリース登録の下書き HTML。
+/// 開くと MusicBrainz のリリース追加画面へ、入力済みの内容を POST で渡す。
+/// 最終確認と送信はブラウザ側で本人が行う。
+pub fn seed_html(tracks: &[CdTrack], album: &str, artist: &str) -> String {
+    let mut fields = String::new();
+    let mut field = |name: &str, value: &str| {
+        if !value.trim().is_empty() {
+            fields.push_str(&format!(
+                "<input type=\"hidden\" name=\"{}\" value=\"{}\">\n",
+                html_escape(name),
+                html_escape(value)
+            ));
+        }
+    };
+    field("name", album);
+    field("artist_credit.names.0.name", artist);
+    field("artist_credit.names.0.artist.name", artist);
+    field("mediums.0.format", "CD");
+    field("language", "jpn");
+    field("script", "Jpan");
+    field("status", "official");
+    field("type", "Album");
+    if let Some(id) = musicbrainz_disc_id(tracks) {
+        field(
+            "edit_note",
+            &format!("Seeded by shizuku-ripper. Disc ID: {id}"),
+        );
+    }
+    for (index, track) in tracks.iter().enumerate() {
+        field(
+            &format!("mediums.0.track.{index}.number"),
+            &track.number.to_string(),
+        );
+        if let Some(title) = &track.title {
+            field(&format!("mediums.0.track.{index}.name"), title);
+        }
+        let millis = (track.duration_sec * 1000.0).round() as u64;
+        field(
+            &format!("mediums.0.track.{index}.length"),
+            &millis.to_string(),
+        );
+        if let Some(track_artist) = &track.artist {
+            if artist.is_empty() || track_artist != artist {
+                field(
+                    &format!("mediums.0.track.{index}.artist_credit.names.0.name"),
+                    track_artist,
+                );
+            }
+        }
+    }
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"utf-8\">\
+<title>MusicBrainz へ登録 - しずくリッパー</title></head>\n\
+<body style=\"background:#05060f;color:#e8f6ff;font-family:sans-serif;text-align:center;padding-top:15%\">\n\
+<p>MusicBrainz のリリース追加画面へ進みます。</p>\n\
+<form id=\"seed\" method=\"post\" action=\"https://musicbrainz.org/release/add\" accept-charset=\"UTF-8\">\n\
+{fields}\
+<button type=\"submit\" style=\"background:#ff7ad9;border:none;border-radius:10px;padding:12px 28px;font-size:16px;cursor:pointer\">MusicBrainzで開く</button>\n\
+</form>\n</body></html>\n"
+    )
+}
+
+#[cfg(test)]
+mod submit_tests {
+    use super::*;
+
+    fn sample_tracks() -> Vec<CdTrack> {
+        [150u32, 16_875]
+            .iter()
+            .enumerate()
+            .map(|(index, lba)| CdTrack {
+                number: (index + 1) as u8,
+                start_sec: 0.0,
+                duration_sec: 225.0,
+                title: Some(format!("曲{}", index + 1)),
+                artist: Some("誰か & 仲間".into()),
+                album: Some("アルバム \"改\"".into()),
+                lba: *lba,
+                leadout: 33_750,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn builds_cdtoc_param_and_attach_url() {
+        let tracks = sample_tracks();
+        assert_eq!(cdtoc_param(&tracks).unwrap(), "1 2 33750 150 16875");
+        let url = attach_url(&tracks).unwrap();
+        assert_eq!(
+            url,
+            "https://musicbrainz.org/cdtoc/attach?toc=1%202%2033750%20150%2016875"
+        );
+        assert!(cdtoc_page_url(&tracks)
+            .unwrap()
+            .starts_with("https://musicbrainz.org/cdtoc/"));
+    }
+
+    #[test]
+    fn seed_html_escapes_and_includes_tracks() {
+        let tracks = sample_tracks();
+        let html = seed_html(&tracks, "アルバム \"改\"", "誰か & 仲間");
+        assert!(html.contains("action=\"https://musicbrainz.org/release/add\""));
+        assert!(html.contains("アルバム &quot;改&quot;"));
+        assert!(html.contains("誰か &amp; 仲間"));
+        assert!(html.contains("mediums.0.track.1.length"));
+        assert!(html.contains("value=\"225000\""));
+        assert!(html.contains("Disc ID:"));
+    }
+}

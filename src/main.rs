@@ -871,6 +871,98 @@ impl eframe::App for App {
                         }
                     }
                 });
+
+                let drive = self.drives.get(self.drive_index);
+                if let Some(drive) = drive {
+                    if drive.media == Media::AudioCd && !drive.tracks.is_empty() {
+                        let tracks = drive.tracks.clone();
+                        let found = drive.cd_note.is_some();
+                        let album_hint = tracks
+                            .first()
+                            .and_then(|track| track.album.clone())
+                            .unwrap_or_else(|| drive.volume_name.clone());
+                        let artist_hint = tracks
+                            .first()
+                            .and_then(|track| track.artist.clone())
+                            .unwrap_or_default();
+                        ui.add_space(10.0);
+                        card(ui, "MusicBrainz", |ui| {
+                            if found {
+                                ui.label(
+                                    egui::RichText::new("このCDは曲名が取れている。")
+                                        .size(12.5)
+                                        .color(MUTED),
+                                );
+                                ui.add_space(6.0);
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 32.0],
+                                        egui::Button::new("Disc IDのページを開く"),
+                                    )
+                                    .clicked()
+                                {
+                                    if let Some(url) = cd::cdtoc_page_url(&tracks) {
+                                        open_url(&url);
+                                        self.say("MusicBrainzのDisc IDページを開いた。");
+                                    }
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "MusicBrainzに無かった。登録すると次から自動で曲名が付く。",
+                                    )
+                                    .size(12.5)
+                                    .color(MUTED),
+                                );
+                                ui.add_space(6.0);
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 34.0],
+                                        egui::Button::new(
+                                            egui::RichText::new("MusicBrainzに登録する")
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(0x2a, 0x08, 0x20)),
+                                        )
+                                        .fill(PINK)
+                                        .corner_radius(10),
+                                    )
+                                    .clicked()
+                                {
+                                    if let Some(url) = cd::attach_url(&tracks) {
+                                        open_url(&url);
+                                        self.say(
+                                            "ブラウザでMusicBrainzを開いた。ログインして、既存リリースへの紐付けか新規リリース登録を進めてね。",
+                                        );
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 32.0],
+                                        egui::Button::new("新規リリースの下書きを開く"),
+                                    )
+                                    .clicked()
+                                {
+                                    let html =
+                                        cd::seed_html(&tracks, &album_hint, &artist_hint);
+                                    let path =
+                                        std::env::temp_dir().join("shizuku_mb_seed.html");
+                                    match std::fs::write(&path, html) {
+                                        Ok(()) => {
+                                            open_url(&path.display().to_string());
+                                            self.say(
+                                                "新規リリースの下書きを開いた。内容を確認してから送信してね。",
+                                            );
+                                        }
+                                        Err(err) => {
+                                            self.say(format!("下書きを作れなかった: {err}"));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
             });
 
         // ---------- メイン ----------
@@ -1041,6 +1133,14 @@ fn card(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
             ui.add_space(6.0);
             contents(ui);
         });
+}
+
+fn open_url(target: &str) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", target])
+        .creation_flags(0x0800_0000)
+        .spawn();
 }
 
 fn detect_disc_folder(picked: &std::path::Path) -> Option<OpticalDrive> {
