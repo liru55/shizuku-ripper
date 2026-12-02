@@ -45,6 +45,41 @@ impl Row {
             Self::Data => "中のファイルをフォルダにコピー".into(),
         }
     }
+
+    fn label_main(&self) -> String {
+        match self {
+            Self::Dvd(title) => title.label_main(),
+            Self::Bd(playlist) => playlist.label_main(),
+            Self::Cd(track) => {
+                let name = track.title.as_deref().unwrap_or("");
+                if name.is_empty() {
+                    format!("トラック {:02}", track.number)
+                } else {
+                    format!("トラック {:02}    {name}", track.number)
+                }
+            }
+            _ => self.label(),
+        }
+    }
+
+    fn duration_text(&self) -> Option<String> {
+        match self {
+            Self::Dvd(title) => Some(
+                title
+                    .duration_sec
+                    .map(ifo::format_duration)
+                    .unwrap_or_else(|| "時間不明".to_string()),
+            ),
+            Self::Bd(playlist) => Some(
+                playlist
+                    .duration_sec
+                    .map(ifo::format_duration)
+                    .unwrap_or_else(|| "時間不明".to_string()),
+            ),
+            Self::Cd(track) => Some(cd::format_mmss(track.duration_sec)),
+            _ => None,
+        }
+    }
 }
 
 fn with_bd_chapters(playlists: Vec<BdPlaylist>) -> Vec<Row> {
@@ -112,6 +147,10 @@ struct App {
     rx: Receiver<Event>,
     tx: mpsc::Sender<Event>,
     scan_id: usize,
+    bulk_open: bool,
+    bulk_text: String,
+    bulk_album: String,
+    bulk_artist: String,
 }
 
 impl App {
@@ -134,6 +173,10 @@ impl App {
             rx,
             tx,
             scan_id: 0,
+            bulk_open: false,
+            bulk_text: String::new(),
+            bulk_album: String::new(),
+            bulk_artist: String::new(),
         };
         app.say_only_status();
         app.spawn_drives();
@@ -194,6 +237,10 @@ impl App {
             Media::AudioCd => {
                 self.titles = drive.tracks.iter().cloned().map(Row::Cd).collect();
                 self.focus(if self.titles.is_empty() { None } else { Some(0) });
+                for line in &drive.cd_log {
+                    self.log.push_str(line);
+                    self.log.push('\n');
+                }
                 let mut note = format!("音楽CD。{} 曲ある。", drive.tracks.len());
                 if let Some(source) = &drive.cd_note {
                     note.push_str(&format!(" {source}。"));
@@ -272,6 +319,68 @@ impl App {
         }
         self.title_index = Some(index);
         self.fill_name();
+    }
+
+    fn open_bulk(&mut self) {
+        if let Some(drive) = self.drives.get(self.drive_index) {
+            self.bulk_text = drive
+                .tracks
+                .iter()
+                .map(|track| track.title.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.bulk_album = drive
+                .tracks
+                .first()
+                .and_then(|track| track.album.clone())
+                .unwrap_or_default();
+            self.bulk_artist = drive
+                .tracks
+                .first()
+                .and_then(|track| track.artist.clone())
+                .unwrap_or_default();
+        }
+        self.bulk_open = true;
+    }
+
+    fn apply_bulk_titles(&mut self) {
+        let album = self.bulk_album.trim().to_string();
+        let artist = self.bulk_artist.trim().to_string();
+        let lines: Vec<String> = self.bulk_text.lines().map(str::to_string).collect();
+        let mut changed = 0usize;
+        let tracks = {
+            let Some(drive) = self.drives.get_mut(self.drive_index) else {
+                return;
+            };
+            if drive.media != Media::AudioCd {
+                return;
+            }
+            for (index, track) in drive.tracks.iter_mut().enumerate() {
+                if let Some(line) = lines.get(index) {
+                    let title = strip_track_prefix(line);
+                    if !title.is_empty() {
+                        track.title = Some(title);
+                        changed += 1;
+                    }
+                }
+                if !album.is_empty() {
+                    track.album = Some(album.clone());
+                }
+                if !artist.is_empty() {
+                    track.artist = Some(artist.clone());
+                }
+            }
+            if changed > 0 && drive.cd_note.is_none() {
+                drive.cd_note = Some("手入力で曲名を設定".to_string());
+            }
+            drive.tracks.clone()
+        };
+        self.titles = tracks.into_iter().map(Row::Cd).collect();
+        self.fill_name();
+        self.bulk_open = false;
+        self.say(format!(
+            "曲名をまとめて反映した。{changed} 曲分。ファイル名とタグにも使う。"
+        ));
     }
 
     fn fill_name(&mut self) {
@@ -960,6 +1069,34 @@ impl eframe::App for App {
                                     }
                                 }
                             }
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            let bulk_label = if self.bulk_open {
+                                "一括入力を閉じる"
+                            } else {
+                                "曲名をまとめて入力"
+                            };
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 32.0],
+                                    egui::Button::new(bulk_label),
+                                )
+                                .clicked()
+                            {
+                                if self.bulk_open {
+                                    self.bulk_open = false;
+                                } else {
+                                    self.open_bulk();
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new(
+                                    "曲目リストを貼れば、全曲分を一度に反映できる。",
+                                )
+                                .size(11.5)
+                                .color(MUTED),
+                            );
                         });
                     }
                 }
@@ -994,7 +1131,8 @@ impl eframe::App for App {
                 });
                 ui.add_space(6.0);
 
-                let list_height = (ui.available_height() - 132.0).max(120.0);
+                let editor_h = if self.bulk_open { 248.0 } else { 0.0 };
+                let list_height = (ui.available_height() - 132.0 - editor_h).max(100.0);
                 egui::Frame::new()
                     .fill(PANEL)
                     .stroke(egui::Stroke::new(1.0_f32, CYAN.gamma_multiply(0.35)))
@@ -1037,6 +1175,12 @@ impl eframe::App for App {
                                     let painter = ui.painter_at(rect);
                                     if selected {
                                         painter.rect_filled(rect, 8.0, PINK_DARK);
+                                        painter.rect_stroke(
+                                            rect,
+                                            8.0,
+                                            egui::Stroke::new(1.0_f32, PINK.gamma_multiply(0.55)),
+                                            egui::StrokeKind::Inside,
+                                        );
                                         painter.rect_filled(
                                             egui::Rect::from_min_max(
                                                 rect.min,
@@ -1050,6 +1194,12 @@ impl eframe::App for App {
                                             rect,
                                             8.0,
                                             egui::Color32::from_rgb(0x16, 0x1a, 0x36),
+                                        );
+                                    } else if index % 2 == 1 {
+                                        painter.rect_filled(
+                                            rect,
+                                            8.0,
+                                            egui::Color32::from_rgb(0x0b, 0x0e, 0x20),
                                         );
                                     }
                                     let text_color = if is_parent {
@@ -1068,10 +1218,19 @@ impl eframe::App for App {
                                             rect.center().y,
                                         ),
                                         egui::Align2::LEFT_CENTER,
-                                        row.label(),
+                                        row.label_main(),
                                         font,
                                         text_color,
                                     );
+                                    if let Some(duration) = row.duration_text() {
+                                        painter.text(
+                                            egui::pos2(rect.right() - 14.0, rect.center().y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            duration,
+                                            egui::FontId::monospace(12.5),
+                                            CYAN.gamma_multiply(0.8),
+                                        );
+                                    }
                                     if response.clicked() {
                                         clicked = Some(index);
                                     }
@@ -1088,6 +1247,80 @@ impl eframe::App for App {
                                 }
                             });
                     });
+
+                if self.bulk_open {
+                    ui.add_space(10.0);
+                    let mut do_apply = false;
+                    let mut do_close = false;
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .stroke(egui::Stroke::new(1.0_f32, PINK.gamma_multiply(0.4)))
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("曲名をまとめて入力")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(PINK),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "1行に1曲ずつ。先頭の番号 (01. など) は自動で外す。空行の曲はそのまま。Webの曲目リストをそのまま貼ってOK。",
+                                )
+                                .size(11.5)
+                                .color(MUTED),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("アルバム").size(12.0).color(MUTED));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.bulk_album)
+                                        .desired_width(200.0),
+                                );
+                                ui.label(
+                                    egui::RichText::new("アーティスト").size(12.0).color(MUTED),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.bulk_artist)
+                                        .desired_width(180.0),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.bulk_text)
+                                    .desired_rows(7)
+                                    .desired_width(f32::INFINITY)
+                                    .font(egui::FontId::proportional(12.5)),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_sized(
+                                        [150.0, 32.0],
+                                        egui::Button::new(
+                                            egui::RichText::new("この内容で反映")
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(0x2a, 0x08, 0x20)),
+                                        )
+                                        .fill(PINK)
+                                        .corner_radius(10),
+                                    )
+                                    .clicked()
+                                {
+                                    do_apply = true;
+                                }
+                                if ui.button("閉じる").clicked() {
+                                    do_close = true;
+                                }
+                            });
+                        });
+                    if do_apply {
+                        self.apply_bulk_titles();
+                    } else if do_close {
+                        self.bulk_open = false;
+                    }
+                }
 
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new("ログ").size(14.0).strong().color(PINK));
@@ -1115,6 +1348,23 @@ impl eframe::App for App {
                     });
             });
     }
+}
+
+/// 一括入力の行頭にある曲番号らしいものを外す ("01." "1)" "トラック3" など)。
+fn strip_track_prefix(line: &str) -> String {
+    let mut s = line.trim();
+    for prefix in ["トラック", "Track", "track", "TRACK"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        let rest = &s[digits.len()..];
+        s = rest.trim_start_matches(['.', '．', ')', '）', ':', '：', '-', '、', ' ']);
+    }
+    s.trim().to_string()
 }
 
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
@@ -1172,6 +1422,7 @@ fn detect_disc_folder(picked: &std::path::Path) -> Option<OpticalDrive> {
         media,
         tracks: Vec::new(),
         cd_note: None,
+        cd_log: Vec::new(),
     })
 }
 
@@ -1578,4 +1829,20 @@ fn main() -> eframe::Result {
             Ok(Box::new(App::new()))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_track_prefix;
+
+    #[test]
+    fn strips_track_numbers() {
+        assert_eq!(strip_track_prefix("01. 青い春"), "青い春");
+        assert_eq!(strip_track_prefix("1) 青い春"), "青い春");
+        assert_eq!(strip_track_prefix("トラック 3 青い春"), "青い春");
+        assert_eq!(strip_track_prefix("Track 12 - 青い春"), "青い春");
+        assert_eq!(strip_track_prefix("青い春"), "青い春");
+        assert_eq!(strip_track_prefix("  07 青い春  "), "青い春");
+        assert_eq!(strip_track_prefix(""), "");
+    }
 }

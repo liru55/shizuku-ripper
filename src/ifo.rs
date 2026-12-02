@@ -31,6 +31,16 @@ impl DvdTitle {
             self.number, length, self.chapters, angle
         )
     }
+
+    /// 時間を除いた表示 (時間は右寄せで別に出す)
+    pub fn label_main(&self) -> String {
+        let angle = if self.angles > 1 {
+            format!("  /  アングル {}", self.angles)
+        } else {
+            String::new()
+        };
+        format!("タイトル {}    {} チャプター{}", self.number, self.chapters, angle)
+    }
 }
 
 pub fn format_duration(seconds: u32) -> String {

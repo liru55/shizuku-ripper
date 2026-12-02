@@ -49,6 +49,16 @@ impl BdPlaylist {
         )
     }
 
+    /// 時間を除いた表示 (時間は右寄せで別に出す)
+    pub fn label_main(&self) -> String {
+        format!(
+            "プレイリスト {:05}    {} チャプター    {} クリップ",
+            self.number,
+            self.chapters(),
+            self.clips.len()
+        )
+    }
+
     /// チャプター番号 (1 始まり) の開始秒と長さ。
     pub fn chapter_range(&self, chapter: u16) -> Option<(f64, f64)> {
         if chapter == 0 {

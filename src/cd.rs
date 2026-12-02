@@ -39,6 +39,8 @@ pub struct CdInfo {
     pub tracks: Vec<CdTrack>,
     /// 曲名情報の出どころ (CD-Text / MusicBrainz / なし)
     pub source_note: Option<String>,
+    /// 曲名取得の過程ログ (MusicBrainz 検索の詳細など)
+    pub log: Vec<String>,
 }
 
 pub fn read_audio_tracks(root: &Path) -> Result<CdInfo, String> {
@@ -134,19 +136,32 @@ unsafe fn read_toc(device: &[u16]) -> Result<CdInfo, String> {
     }
     let mut tracks = parse_toc(&output)?;
     let mut source_note = None;
-    if let Ok(text) = read_cdtext(handle) {
-        apply_cdtext(&mut tracks, &text);
-        if tracks.iter().any(|track| track.title.is_some()) {
-            source_note = Some("CD-Text で曲名を取得".to_string());
+    let mut log = Vec::new();
+    match read_cdtext(handle) {
+        Ok(text) => {
+            apply_cdtext(&mut tracks, &text);
+            if tracks.iter().any(|track| track.title.is_some()) {
+                source_note = Some("CD-Text で曲名を取得".to_string());
+                log.push("CD-Text: 曲名が入っていた。".to_string());
+            } else {
+                log.push("CD-Text: 曲名は入っていなかった。".to_string());
+            }
         }
+        Err(_) => log.push("CD-Text: 読めなかった。".to_string()),
     }
     unsafe { CloseHandle(handle) };
     if tracks.iter().all(|track| track.title.is_none()) {
-        source_note = lookup_musicbrainz(&mut tracks);
+        source_note = lookup_musicbrainz(&mut tracks, &mut log);
+    }
+    if tracks.iter().all(|track| track.title.is_none()) {
+        if let Some(note) = lookup_gnudb(&mut tracks, &mut log) {
+            source_note = Some(note);
+        }
     }
     Ok(CdInfo {
         tracks,
         source_note,
+        log,
     })
 }
 
@@ -229,7 +244,7 @@ pub fn musicbrainz_disc_id(tracks: &[CdTrack]) -> Option<String> {
     )
 }
 
-fn musicbrainz_get(url: &str) -> Option<serde_json::Value> {
+fn musicbrainz_get(url: &str) -> Result<serde_json::Value, String> {
     let output = std::process::Command::new("curl.exe")
         .args([
             "-fsS",
@@ -241,12 +256,136 @@ fn musicbrainz_get(url: &str) -> Option<serde_json::Value> {
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .ok()?;
+        .map_err(|err| format!("curl を起動できなかった: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("理由不明");
+        return Err(format!(
+            "HTTP取得に失敗した (コード {}): {}",
+            output.status.code().unwrap_or(-1),
+            detail
+        ));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     if !text.trim_start().starts_with('{') {
-        return None;
+        return Err("JSONじゃない応答が返った。".to_string());
     }
-    serde_json::from_str::<serde_json::Value>(text.trim()).ok()
+    serde_json::from_str::<serde_json::Value>(text.trim())
+        .map_err(|err| format!("応答JSONを読めなかった: {err}"))
+}
+
+/// freedb 形式の Disc ID を計算する (gnudb 用)。
+fn freedb_disc_id(tracks: &[CdTrack]) -> Option<String> {
+    let first = tracks.first()?;
+    let mut checksum: u64 = 0;
+    for track in tracks {
+        let mut seconds = (track.lba / 75) as u64;
+        while seconds > 0 {
+            checksum += seconds % 10;
+            seconds /= 10;
+        }
+    }
+    let total = (first.leadout / 75).saturating_sub(first.lba / 75) as u64;
+    let id = ((checksum % 255) << 24) | ((total & 0xffff) << 8) | tracks.len() as u64;
+    Some(format!("{id:08x}"))
+}
+
+fn gnudb_get(query: &str) -> Result<String, String> {
+    let url = format!(
+        "https://gnudb.gnudb.org/~cddb/cddb.cgi?{query}&hello=shizuku+localhost+shizuku-ripper+0.1&proto=6"
+    );
+    let output = std::process::Command::new("curl.exe")
+        .args(["-fsS", "-m", "20", &url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| format!("curl を起動できなかった: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "HTTP取得に失敗した (コード {})",
+            output.status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// gnudb (freedb) で曲名を探す。MusicBrainz で見つからなかったときの予備。
+fn lookup_gnudb(tracks: &mut [CdTrack], log: &mut Vec<String>) -> Option<String> {
+    let disc_id = freedb_disc_id(tracks)?;
+    log.push(format!("gnudb: freedb Disc ID は {disc_id}"));
+    let first = tracks.first()?;
+    let mut query = format!("cmd=cddb+query+{disc_id}+{}", tracks.len());
+    for track in tracks.iter() {
+        query.push('+');
+        query.push_str(&(track.lba / 75).to_string());
+    }
+    query.push('+');
+    query.push_str(&(first.leadout / 75).to_string());
+    let found = match gnudb_get(&query) {
+        Ok(text) => text,
+        Err(err) => {
+            log.push(format!("gnudb: 検索が失敗した。{err}"));
+            return None;
+        }
+    };
+    let mut lines = found.lines();
+    let first_line = lines.next().unwrap_or("").trim().to_string();
+    let (category, matched_id) = if let Some(rest) = first_line.strip_prefix("200 ") {
+        let mut parts = rest.splitn(3, ' ');
+        (parts.next()?.to_string(), parts.next()?.to_string())
+    } else if first_line.starts_with("211") || first_line.starts_with("210") {
+        let line = lines.find(|line| {
+            let line = line.trim();
+            !line.is_empty() && line != "."
+        })?;
+        let mut parts = line.trim().splitn(3, ' ');
+        (parts.next()?.to_string(), parts.next()?.to_string())
+    } else {
+        log.push(format!("gnudb: 一致なし ({first_line})"));
+        return None;
+    };
+    log.push(format!(
+        "gnudb: ヒットした。カテゴリ {category} / ID {matched_id} を読む。"
+    ));
+    let read = gnudb_get(&format!("cmd=cddb+read+{category}+{matched_id}")).ok()?;
+    let mut album_artist: Option<String> = None;
+    let mut album_title: Option<String> = None;
+    for line in read.lines() {
+        if let Some(value) = line.strip_prefix("DTITLE=") {
+            if let Some((artist, title)) = value.split_once(" / ") {
+                album_artist = Some(artist.trim().to_string());
+                album_title = Some(title.trim().to_string());
+            } else {
+                album_title = Some(value.trim().to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("TTITLE") {
+            if let Some((num, title)) = rest.split_once('=') {
+                if let Ok(index) = num.trim().parse::<usize>() {
+                    if let Some(track) = tracks.get_mut(index) {
+                        track.title = Some(title.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    for track in tracks.iter_mut() {
+        if track.artist.is_none() {
+            track.artist = album_artist.clone();
+        }
+        if track.album.is_none() {
+            track.album = album_title.clone();
+        }
+    }
+    if tracks.iter().any(|track| track.title.is_some()) {
+        log.push("gnudb: 曲名を反映した。".to_string());
+        Some(format!("gnudb で曲名を取得 (freedb ID: {disc_id})"))
+    } else {
+        log.push("gnudb: エントリはあったけど曲名が空だった。".to_string());
+        None
+    }
 }
 
 fn apply_release(tracks: &mut [CdTrack], release: &serde_json::Value, disc_id: Option<&str>) {
@@ -330,26 +469,63 @@ fn apply_release(tracks: &mut [CdTrack], release: &serde_json::Value, disc_id: O
     }
 }
 
+fn release_summary(release: &serde_json::Value) -> String {
+    let title = release
+        .get("title")
+        .and_then(|value| value.as_str())
+        .unwrap_or("(タイトル不明)");
+    let artist = release
+        .get("artist-credit")
+        .and_then(|value| value.as_array())
+        .and_then(|credits| credits.first())
+        .and_then(|credit| credit.get("name"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    if artist.is_empty() {
+        title.to_string()
+    } else {
+        format!("{artist} / {title}")
+    }
+}
+
 /// MusicBrainz で曲名を探す。まず正式な Disc ID で引き、ダメなら TOC 検索に落とす。
-/// 見つかったら出どころメモを返す。
-fn lookup_musicbrainz(tracks: &mut [CdTrack]) -> Option<String> {
+/// 過程は log に残す。見つかったら出どころメモを返す。
+fn lookup_musicbrainz(tracks: &mut [CdTrack], log: &mut Vec<String>) -> Option<String> {
     let disc_id = musicbrainz_disc_id(tracks);
+    match &disc_id {
+        Some(id) => log.push(format!("MusicBrainz: Disc ID は {id}")),
+        None => log.push("MusicBrainz: Disc ID を作れなかった。".to_string()),
+    }
     if let Some(id) = &disc_id {
         let url = format!(
             "https://musicbrainz.org/ws/2/discid/{id}?inc=artists+recordings&fmt=json"
         );
-        if let Some(json) = musicbrainz_get(&url) {
-            if let Some(release) = json
-                .get("releases")
-                .and_then(|value| value.as_array())
-                .and_then(|releases| releases.first())
-            {
-                let release = release.clone();
-                apply_release(tracks, &release, Some(id));
-                if tracks.iter().any(|track| track.title.is_some()) {
-                    return Some(format!("MusicBrainz で曲名を取得 (Disc ID: {id})"));
+        log.push("MusicBrainz: Disc IDで検索中。".to_string());
+        match musicbrainz_get(&url) {
+            Ok(json) => {
+                let releases = json
+                    .get("releases")
+                    .and_then(|value| value.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                log.push(format!(
+                    "MusicBrainz: Disc IDの候補は {} 件。",
+                    releases.len()
+                ));
+                if let Some(release) = releases.first().cloned() {
+                    log.push(format!(
+                        "MusicBrainz: 候補の先頭は「{}」。",
+                        release_summary(&release)
+                    ));
+                    apply_release(tracks, &release, Some(id));
+                    if tracks.iter().any(|track| track.title.is_some()) {
+                        log.push("MusicBrainz: 曲名を反映した。".to_string());
+                        return Some(format!("MusicBrainz で曲名を取得 (Disc ID: {id})"));
+                    }
+                    log.push("MusicBrainz: 候補はあったけど曲名を反映できなかった。".to_string());
                 }
             }
+            Err(err) => log.push(format!("MusicBrainz: Disc ID検索が失敗した。{err}")),
         }
     }
     // フォールバック: TOC からの近似検索
@@ -361,12 +537,19 @@ fn lookup_musicbrainz(tracks: &mut [CdTrack]) -> Option<String> {
     }
     let url =
         format!("https://musicbrainz.org/ws/2/discid/-?toc={toc}&inc=artists+recordings&fmt=json");
-    let json = musicbrainz_get(&url)?;
-    let release = json
-        .get("releases")
-        .and_then(|value| value.as_array())
-        .and_then(|releases| {
-            releases
+    log.push("MusicBrainz: TOCで近似検索中。".to_string());
+    match musicbrainz_get(&url) {
+        Ok(json) => {
+            let releases = json
+                .get("releases")
+                .and_then(|value| value.as_array())
+                .cloned()
+                .unwrap_or_default();
+            log.push(format!(
+                "MusicBrainz: TOC検索の候補は {} 件。",
+                releases.len()
+            ));
+            let release = releases
                 .iter()
                 .find(|release| {
                     release
@@ -379,14 +562,23 @@ fn lookup_musicbrainz(tracks: &mut [CdTrack]) -> Option<String> {
                         == tracks.len()
                 })
                 .or_else(|| releases.first())
-        })?
-        .clone();
-    apply_release(tracks, &release, disc_id.as_deref());
-    if tracks.iter().any(|track| track.title.is_some()) {
-        Some("MusicBrainz で曲名を取得 (TOC検索)".to_string())
-    } else {
-        None
+                .cloned();
+            if let Some(release) = release {
+                log.push(format!(
+                    "MusicBrainz: 使う候補は「{}」。",
+                    release_summary(&release)
+                ));
+                apply_release(tracks, &release, disc_id.as_deref());
+                if tracks.iter().any(|track| track.title.is_some()) {
+                    log.push("MusicBrainz: 曲名を反映した。".to_string());
+                    return Some("MusicBrainz で曲名を取得 (TOC検索)".to_string());
+                }
+                log.push("MusicBrainz: 候補はあったけど曲名を反映できなかった。".to_string());
+            }
+        }
+        Err(err) => log.push(format!("MusicBrainz: TOC検索が失敗した。{err}")),
     }
+    None
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
@@ -541,6 +733,27 @@ fn msf_frames(address: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_freedb_disc_id() {
+        // オフセット 2秒/225秒、リードアウト 450秒、2曲。
+        // チェックサム = (2) + (2+2+5) = 11、合計 = 448秒。
+        // id = (11 << 24) | (448 << 8) | 2 = 0x0b01c002
+        let mut tracks = Vec::new();
+        for (index, lba) in [150u32, 16_875].iter().enumerate() {
+            tracks.push(CdTrack {
+                number: (index + 1) as u8,
+                start_sec: 0.0,
+                duration_sec: 225.0,
+                title: None,
+                artist: None,
+                album: None,
+                lba: *lba,
+                leadout: 33_750,
+            });
+        }
+        assert_eq!(freedb_disc_id(&tracks).as_deref(), Some("0b01c002"));
+    }
 
     #[test]
     fn parses_two_audio_tracks() {

@@ -20,6 +20,7 @@ pub struct OpticalDrive {
     pub media: Media,
     pub tracks: Vec<CdTrack>,
     pub cd_note: Option<String>,
+    pub cd_log: Vec<String>,
 }
 
 impl OpticalDrive {
@@ -123,23 +124,24 @@ fn parse_drives(raw: &str) -> Result<Vec<OpticalDrive>, String> {
                 media: Media::Empty,
                 tracks: Vec::new(),
                 cd_note: None,
+                cd_log: Vec::new(),
             });
             continue;
         }
         let root = PathBuf::from(format!("{letter}\\"));
-        let (media, tracks, cd_note) = if dvd {
-            (Media::Dvd, Vec::new(), None)
+        let (media, tracks, cd_note, cd_log) = if dvd {
+            (Media::Dvd, Vec::new(), None, Vec::new())
         } else if bd {
-            (Media::Bluray, Vec::new(), None)
+            (Media::Bluray, Vec::new(), None, Vec::new())
         } else if !loaded {
-            (Media::Empty, Vec::new(), None)
+            (Media::Empty, Vec::new(), None, Vec::new())
         } else {
             match cd::read_audio_tracks(&root) {
                 Ok(info) if !info.tracks.is_empty() => {
-                    (Media::AudioCd, info.tracks, info.source_note)
+                    (Media::AudioCd, info.tracks, info.source_note, info.log)
                 }
-                _ if cd::has_files(&root) => (Media::Data, Vec::new(), None),
-                _ => (Media::Empty, Vec::new(), None),
+                _ if cd::has_files(&root) => (Media::Data, Vec::new(), None, Vec::new()),
+                _ => (Media::Empty, Vec::new(), None, Vec::new()),
             }
         };
         drives.push(OpticalDrive {
@@ -149,6 +151,7 @@ fn parse_drives(raw: &str) -> Result<Vec<OpticalDrive>, String> {
             media,
             tracks,
             cd_note,
+            cd_log,
         });
     }
     Ok(drives)
