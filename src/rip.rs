@@ -59,6 +59,42 @@ pub fn cd_output_name(volume: &str, track: u8, title: Option<&str>, extension: &
     format!("{}.{}", sanitize_stem(&stem), extension)
 }
 
+/// CD のアップコンバート先。
+/// CD の 44.1kHz に対して整数倍のレートだけを選ぶ (44.1 -> 48 系への変換はしない)。
+/// 元の音情報が増えるわけではないので、既定はオフ。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CdUpconvert {
+    #[default]
+    Off,
+    K88_2,
+    K176_4,
+}
+
+impl CdUpconvert {
+    pub fn sample_rate(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::K88_2 => Some(88_200),
+            Self::K176_4 => Some(176_400),
+        }
+    }
+}
+
+/// FLAC 出力にアップコンバートの引数を付ける。
+/// use_soxr=false のときは標準リサンプラーを使う (libsoxr 無しビルド向けの予備)。
+fn add_upconvert_args(cmd: &mut Command, upconvert: CdUpconvert, use_soxr: bool) {
+    let Some(rate) = upconvert.sample_rate() else {
+        return;
+    };
+    let filter = if use_soxr {
+        format!("aresample={rate}:resampler=soxr:precision=28:dither_method=triangular")
+    } else {
+        format!("aresample={rate}:dither_method=triangular")
+    };
+    cmd.arg("-af").arg(filter);
+    cmd.args(["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]);
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MediaTags {
     pub title: String,
@@ -362,6 +398,7 @@ pub fn rip_cd_track(
     duration_sec: f64,
     destination: &Path,
     compress: bool,
+    upconvert: CdUpconvert,
     tags: &MediaTags,
     on_progress: impl Fn(Option<f32>, String) + Send,
     cancel: Arc<AtomicBool>,
@@ -371,35 +408,63 @@ pub fn rip_cd_track(
         std::fs::create_dir_all(parent).map_err(|err| format!("保存先を作れなかった: {err}"))?;
     }
     let device = drive_letter.trim_end_matches(['\\', '/']);
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.arg("-hide_banner")
-        .arg("-y")
-        .arg("-ss")
-        .arg(format!("{start_sec:.3}"))
-        .arg("-t")
-        .arg(format!("{duration_sec:.3}"))
-        .arg("-f")
-        .arg("libcdio")
-        .arg("-paranoia_mode")
-        .arg("overlap")
-        .arg("-i")
-        .arg(device)
-        .arg("-vn")
-        .arg("-progress")
-        .arg("pipe:1")
-        .arg("-nostats");
-    if compress {
-        cmd.args(["-c:a", "aac", "-b:a", "256k"]);
-    } else {
-        cmd.args(["-c:a", "flac"]);
+    let build = |use_soxr: bool| {
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.arg("-hide_banner")
+            .arg("-y")
+            .arg("-ss")
+            .arg(format!("{start_sec:.3}"))
+            .arg("-t")
+            .arg(format!("{duration_sec:.3}"))
+            .arg("-f")
+            .arg("libcdio")
+            .arg("-paranoia_mode")
+            .arg("overlap")
+            .arg("-i")
+            .arg(device)
+            .arg("-vn")
+            .arg("-progress")
+            .arg("pipe:1")
+            .arg("-nostats");
+        if compress {
+            cmd.args(["-c:a", "aac", "-b:a", "256k"]);
+        } else {
+            cmd.args(["-c:a", "flac"]);
+            add_upconvert_args(&mut cmd, upconvert, use_soxr);
+        }
+        add_tags(&mut cmd, tags);
+        cmd.arg(destination)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd
+    };
+    run_cd_with_fallback(build, destination, duration_sec, upconvert, compress, &on_progress, cancel)
+}
+
+/// アップコンバート時はまず SoXR で変換し、libsoxr が無いビルドで失敗したら
+/// 標準リサンプラーでもう一度だけ変換する。
+fn run_cd_with_fallback(
+    build: impl Fn(bool) -> Command,
+    destination: &Path,
+    duration_sec: f64,
+    upconvert: CdUpconvert,
+    compress: bool,
+    on_progress: &(impl Fn(Option<f32>, String) + Send),
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let duration = Some(duration_sec.round() as u32);
+    match run_ffmpeg(build(true), destination, duration, on_progress, cancel.clone()) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if compress || upconvert.sample_rate().is_none() || err.contains("止めた") {
+                return Err(err);
+            }
+            on_progress(None, "SoXRが使えなかったので標準リサンプラーで変換し直している".into());
+            run_ffmpeg(build(false), destination, duration, on_progress, cancel)
+        }
     }
-    add_tags(&mut cmd, tags);
-    cmd.arg(destination)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-    run_ffmpeg(cmd, destination, Some(duration_sec.round() as u32), on_progress, cancel)
 }
 
 pub fn copy_data_disc(
@@ -797,6 +862,7 @@ pub fn split_cd_track(
     duration_sec: f64,
     destination: &Path,
     compress: bool,
+    upconvert: CdUpconvert,
     tags: &MediaTags,
     on_progress: impl Fn(Option<f32>, String) + Send,
     cancel: Arc<AtomicBool>,
@@ -805,29 +871,48 @@ pub fn split_cd_track(
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("保存先を作れなかった: {err}"))?;
     }
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.arg("-hide_banner")
-        .arg("-y")
-        .arg("-ss")
-        .arg(format!("{start_sec:.3}"))
-        .arg("-t")
-        .arg(format!("{duration_sec:.3}"))
-        .arg("-i")
-        .arg(image)
-        .arg("-vn")
-        .arg("-progress")
-        .arg("pipe:1")
-        .arg("-nostats");
-    if compress {
-        cmd.args(["-c:a", "aac", "-b:a", "256k"]);
-    } else {
-        cmd.args(["-c:a", "flac"]);
+    let build = |use_soxr: bool| {
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.arg("-hide_banner")
+            .arg("-y")
+            .arg("-ss")
+            .arg(format!("{start_sec:.3}"))
+            .arg("-t")
+            .arg(format!("{duration_sec:.3}"))
+            .arg("-i")
+            .arg(image)
+            .arg("-vn")
+            .arg("-progress")
+            .arg("pipe:1")
+            .arg("-nostats");
+        if compress {
+            cmd.args(["-c:a", "aac", "-b:a", "256k"]);
+        } else {
+            cmd.args(["-c:a", "flac"]);
+            add_upconvert_args(&mut cmd, upconvert, use_soxr);
+        }
+        add_tags(&mut cmd, tags);
+        cmd.arg(destination)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd
+    };
+    run_cd_with_fallback(build, destination, duration_sec, upconvert, compress, &on_progress, cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upconvert_rates_are_integer_multiples_of_cd() {
+        assert_eq!(CdUpconvert::Off.sample_rate(), None);
+        assert_eq!(CdUpconvert::K88_2.sample_rate(), Some(88_200));
+        assert_eq!(CdUpconvert::K176_4.sample_rate(), Some(176_400));
+        for rate in [88_200u32, 176_400] {
+            assert_eq!(rate % 44_100, 0);
+        }
     }
-    add_tags(&mut cmd, tags);
-    cmd.arg(destination)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-    run_ffmpeg(cmd, destination, Some(duration_sec.round() as u32), on_progress, cancel)
 }
