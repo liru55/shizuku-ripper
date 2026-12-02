@@ -1,0 +1,46 @@
+   Compiling winit v0.30.13
+   Compiling glutin v0.32.3
+   Compiling egui v0.31.1
+   Compiling glutin-winit v0.5.0
+   Compiling egui_glow v0.31.1
+   Compiling egui-winit v0.31.1
+   Compiling eframe v0.31.1
+   Compiling dvdrip v0.1.0 (F:\dvd_rip)
+warning: function `rip_title` is never used
+   --> src\rip.rs:140:8
+    |
+140 | pub fn rip_title(
+    |        ^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `dvdrip` (bin "dvdrip") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 18.84s
+   Compiling dvdrip v0.1.0 (F:\dvd_rip)
+warning: function `rip_title` is never used
+   --> src\rip.rs:140:8
+    |
+140 | pub fn rip_title(
+    |        ^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `dvdrip` (bin "dvdrip" test) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 1.78s
+     Running unittests src\main.rs (target\release\deps\dvdrip-0ee24bd713271322.exe)
+
+running 11 tests
+test bd::tests::parses_synthetic_playlist ... ok
+test cd::submit_tests::builds_cdtoc_param_and_attach_url ... ok
+test cd::tests::builds_freedb_disc_id ... ok
+test cd::submit_tests::seed_html_escapes_and_includes_tracks ... ok
+test cd::tests::applies_cdstub_titles ... ok
+test cd::tests::builds_musicbrainz_disc_id ... ok
+test cd::tests::parses_two_audio_tracks ... ok
+test cd::tests::reads_album_and_track_titles ... ok
+test tests::parses_bulk_lines_with_artist_and_duration ... ok
+test tests::strips_track_numbers ... ok
+test ifo::tests::parses_synthetic_title ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

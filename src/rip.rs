@@ -751,3 +751,83 @@ pub fn rip_bd_playlist(
     let _ = std::fs::remove_file(&list_path);
     result
 }
+
+/// CD 全体を 1 回の連続読みで WAV イメージに落とす。
+/// トラックごとの -ss 指定は libcdio がディスク上で這うように遅くなるため、
+/// 先に通しで読んでからローカルファイルで切り分ける方式にしている。
+pub fn rip_cd_full_image(
+    drive_letter: &str,
+    destination: &Path,
+    duration_sec: f64,
+    on_progress: impl Fn(Option<f32>, String) + Send,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let ffmpeg = ffmpeg_path()?;
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("保存先を作れなかった: {err}"))?;
+    }
+    let device = drive_letter.trim_end_matches(['\\', '/']);
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.arg("-hide_banner")
+        .arg("-y")
+        .arg("-f")
+        .arg("libcdio")
+        .arg("-paranoia_mode")
+        .arg("overlap")
+        .arg("-i")
+        .arg(device)
+        .arg("-vn")
+        .arg("-progress")
+        .arg("pipe:1")
+        .arg("-nostats")
+        .args(["-c:a", "pcm_s16le"])
+        .arg(destination)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    run_ffmpeg(cmd, destination, Some(duration_sec.round() as u32), on_progress, cancel)
+}
+
+/// CD イメージ（WAV）から 1 トラックを切り出してタグを付ける。ファイル入力なので一瞬で終わる。
+#[allow(clippy::too_many_arguments)]
+pub fn split_cd_track(
+    image: &Path,
+    start_sec: f64,
+    duration_sec: f64,
+    destination: &Path,
+    compress: bool,
+    tags: &MediaTags,
+    on_progress: impl Fn(Option<f32>, String) + Send,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let ffmpeg = ffmpeg_path()?;
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("保存先を作れなかった: {err}"))?;
+    }
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.arg("-hide_banner")
+        .arg("-y")
+        .arg("-ss")
+        .arg(format!("{start_sec:.3}"))
+        .arg("-t")
+        .arg(format!("{duration_sec:.3}"))
+        .arg("-i")
+        .arg(image)
+        .arg("-vn")
+        .arg("-progress")
+        .arg("pipe:1")
+        .arg("-nostats");
+    if compress {
+        cmd.args(["-c:a", "aac", "-b:a", "256k"]);
+    } else {
+        cmd.args(["-c:a", "flac"]);
+    }
+    add_tags(&mut cmd, tags);
+    cmd.arg(destination)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    run_ffmpeg(cmd, destination, Some(duration_sec.round() as u32), on_progress, cancel)
+}

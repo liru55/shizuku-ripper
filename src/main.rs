@@ -1698,6 +1698,7 @@ fn rip_selected(
 ) -> Result<PathBuf, String> {
     let total = rows.len().max(1) as f32;
     let letter = drive.root.to_string_lossy().chars().take(2).collect::<String>();
+    let cd_image = prepare_cd_image(drive, rows, out_dir, tx, cancel)?;
     let mut last = out_dir.to_path_buf();
     for (index, row) in rows.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -1734,7 +1735,9 @@ fn rip_selected(
         last = dest.clone();
         let on_progress = |ratio: Option<f32>, text: String| {
             let done = index as f32 + ratio.unwrap_or(0.0);
-            let _ = tx.send(Event::Progress(Some((done / total).min(1.0)), text));
+            let frac = (done / total).min(1.0);
+            let frac = if cd_image.is_some() { 0.9 + 0.1 * frac } else { frac };
+            let _ = tx.send(Event::Progress(Some(frac), text));
         };
         match row {
             Row::Bd(item) => {
@@ -1793,21 +1796,75 @@ fn rip_selected(
             }
             Row::Cd(track) => {
                 let tags = cd_tags(track, drive.tracks.len());
-                rip::rip_cd_track(
-                    &letter,
-                    track.start_sec,
-                    track.duration_sec,
-                    &dest,
-                    false,
-                    &tags,
-                    &on_progress,
-                    cancel.clone(),
-                )?
+                if let Some(image) = &cd_image {
+                    rip::split_cd_track(
+                        image,
+                        track.start_sec,
+                        track.duration_sec,
+                        &dest,
+                        false,
+                        &tags,
+                        &on_progress,
+                        cancel.clone(),
+                    )?
+                } else {
+                    rip::rip_cd_track(
+                        &letter,
+                        track.start_sec,
+                        track.duration_sec,
+                        &dest,
+                        false,
+                        &tags,
+                        &on_progress,
+                        cancel.clone(),
+                    )?
+                }
             }
             Row::Data => rip::copy_data_disc(&drive.root, &dest, &on_progress, cancel.clone())?,
         }
     }
+    if let Some(image) = &cd_image {
+        let _ = std::fs::remove_file(image);
+    }
     Ok(last)
+}
+
+/// CD の行が含まれるときは、先にディスク全体を通し読みして WAV イメージを作る。
+/// トラックごとのシークは libcdio がディスク上で極端に遅くなるため。
+/// 進捗は全体の 90% を読み取り、残り 10% を切り分けに割り当てる。
+fn prepare_cd_image(
+    drive: &drives::OpticalDrive,
+    rows: &[Row],
+    out_dir: &std::path::Path,
+    tx: &std::sync::mpsc::Sender<Event>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<PathBuf>, String> {
+    if !rows.iter().any(|row| matches!(row, Row::Cd(_))) {
+        return Ok(None);
+    }
+    let letter = drive.root.to_string_lossy().chars().take(2).collect::<String>();
+    let total_sec = rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Cd(track) => Some(track.start_sec + track.duration_sec),
+            _ => None,
+        })
+        .fold(0.0f64, f64::max);
+    let image = out_dir.join(".shizuku_cd_image.wav");
+    let _ = std::fs::remove_file(&image);
+    let on_progress = |ratio: Option<f32>, text: String| {
+        let _ = tx.send(Event::Progress(
+            ratio.map(|value| value * 0.9),
+            format!("CD全体を読んでいる（{text}）"),
+        ));
+    };
+    match rip::rip_cd_full_image(&letter, &image, total_sec, on_progress, cancel.clone()) {
+        Ok(()) => Ok(Some(image)),
+        Err(err) => {
+            let _ = std::fs::remove_file(&image);
+            Err(err)
+        }
+    }
 }
 
 fn cd_filename(volume: &str, track: &cd::CdTrack) -> String {
