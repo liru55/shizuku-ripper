@@ -139,6 +139,7 @@ struct App {
     out_dir: String,
     out_name: String,
     transcode: bool,
+    cd_upconvert: rip::CdUpconvert,
     status: String,
     log: String,
     progress: f32,
@@ -165,6 +166,7 @@ impl App {
             out_dir: dirs_videos(),
             out_name: String::new(),
             transcode: false,
+            cd_upconvert: rip::CdUpconvert::Off,
             status: "ドライブを探している。".into(),
             log: String::new(),
             progress: 0.0,
@@ -528,9 +530,10 @@ impl App {
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
         let transcode = self.transcode;
+        let upconvert = self.cd_upconvert;
         let out_dir = PathBuf::from(&self.out_dir);
         thread::spawn(move || {
-            let result = rip_selected(&drive, &out_dir, &single_name, transcode, &rows, &tx, &cancel);
+            let result = rip_selected(&drive, &out_dir, &single_name, transcode, upconvert, &rows, &tx, &cancel);
             let _ = tx.send(Event::Finished(result));
         });
     }
@@ -632,9 +635,10 @@ impl App {
                 self.say(format!("トラック {} 曲を書き出す。", tracks.len()));
                 let tx = self.tx.clone();
                 let cancel = self.cancel.clone();
+                let upconvert = self.cd_upconvert;
                 let letter = drive.root.to_string_lossy().chars().take(2).collect::<String>();
                 thread::spawn(move || {
-                    let result = rip_all_tracks(&letter, &volume, &out_dir, transcode, &tracks, &tx, &cancel);
+                    let result = rip_all_tracks(&letter, &volume, &out_dir, transcode, upconvert, &tracks, &tx, &cancel);
                     let _ = tx.send(Event::Finished(result));
                 });
             }
@@ -1006,7 +1010,7 @@ impl eframe::App for App {
                     ui.label(egui::RichText::new("ファイル名").size(12.0).color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.out_name)
-                            .desired_width(f32::INFINITY),
+                            .desired_width(ui.available_width()),
                     );
                 });
 
@@ -1015,6 +1019,15 @@ impl eframe::App for App {
                     let media = self.drives.get(self.drive_index).map(|drive| drive.media);
                     if media == Some(Media::AudioCd) {
                         ui.label("音楽CDはロスレス（FLAC）で書き出す。");
+                        ui.add_space(4.0);
+                        ui.radio_value(&mut self.cd_upconvert, rip::CdUpconvert::Off, "そのまま（44.1kHz／16bit）");
+                        ui.radio_value(&mut self.cd_upconvert, rip::CdUpconvert::K88_2, "88.2kHz／24bit にアップコンバート");
+                        ui.radio_value(&mut self.cd_upconvert, rip::CdUpconvert::K176_4, "176.4kHz／24bit にアップコンバート");
+                        ui.label(
+                            egui::RichText::new("元の音情報は増えないよ。再生機器に合わせたいときだけ使ってね。")
+                                .size(11.0)
+                                .color(MUTED),
+                        );
                         ui.add_space(4.0);
                     } else if media != Some(Media::Data) && media != Some(Media::Empty) {
                         if ui
@@ -1692,6 +1705,7 @@ fn rip_selected(
     out_dir: &std::path::Path,
     single_name: &str,
     transcode: bool,
+    upconvert: rip::CdUpconvert,
     rows: &[Row],
     tx: &std::sync::mpsc::Sender<Event>,
     cancel: &Arc<AtomicBool>,
@@ -1803,6 +1817,7 @@ fn rip_selected(
                         track.duration_sec,
                         &dest,
                         false,
+                        upconvert,
                         &tags,
                         &on_progress,
                         cancel.clone(),
@@ -1814,6 +1829,7 @@ fn rip_selected(
                         track.duration_sec,
                         &dest,
                         false,
+                        upconvert,
                         &tags,
                         &on_progress,
                         cancel.clone(),
@@ -2024,6 +2040,7 @@ fn rip_all_tracks(
     volume: &str,
     out_dir: &std::path::Path,
     _transcode: bool,
+    upconvert: rip::CdUpconvert,
     tracks: &[cd::CdTrack],
     tx: &std::sync::mpsc::Sender<Event>,
     cancel: &Arc<AtomicBool>,
@@ -2041,6 +2058,7 @@ fn rip_all_tracks(
             track.duration_sec,
             &dest,
             false,
+            upconvert,
             &tags,
             |ratio, _text| {
                 let done = index as f32 + ratio.unwrap_or(0.0);
