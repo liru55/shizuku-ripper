@@ -610,9 +610,55 @@ fn kill(pid: u32) {
 // ---------- Blu-ray ----------
 
 fn bluray_url(root: &Path) -> String {
+    // libbluray には "bluray:K:" の形で渡す。"/K:/" のような URL 風の形だと
+    // Windows ではドライブを開けないことがある。
     let path = root.to_string_lossy().replace('\\', "/");
     let path = path.trim_end_matches('/');
-    format!("bluray:/{path}/")
+    format!("bluray:{path}")
+}
+
+/// exe と同じフォルダを子プロセスの PATH の先頭に入れた Command を作る。
+/// exe の隣に同梱した libaacs.dll / libbdplus.dll を、ffmpeg/ffprobe の中の
+/// libbluray が見つけられるようにするため。
+fn command_with_bundled_path(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let mut paths: Vec<PathBuf> = vec![dir.to_path_buf()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
+    cmd
+}
+
+/// exe の隣に KEYDB.cfg が同梱されていたら、libaacs の置き場所
+/// (%APPDATA%\aacs\KEYDB.cfg) へ、まだ無いときだけコピーする。
+fn ensure_aacs_keydb() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let bundled = dir.join("KEYDB.cfg");
+    if !bundled.is_file() {
+        return;
+    }
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return;
+    };
+    let dest_dir = PathBuf::from(appdata).join("aacs");
+    let dest = dest_dir.join("KEYDB.cfg");
+    if dest.is_file() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dest_dir);
+    let _ = std::fs::copy(&bundled, &dest);
 }
 
 fn apply_bd_codec(cmd: &mut Command, transcode: bool, has_pcm: bool) {
@@ -649,7 +695,7 @@ fn probe_has_pcm_bluray(ffmpeg: &Path, root: &Path, playlist_number: u16) -> boo
     let Some(ffprobe) = ffprobe_path(ffmpeg) else {
         return false;
     };
-    let output = Command::new(ffprobe)
+    let output = command_with_bundled_path(&ffprobe)
         .arg("-v")
         .arg("error")
         .arg("-playlist")
@@ -707,6 +753,7 @@ pub fn rip_bd_playlist(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let ffmpeg = ffmpeg_path()?;
+    ensure_aacs_keydb();
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("保存先を作れなかった: {err}"))?;
     }
@@ -724,7 +771,7 @@ pub fn rip_bd_playlist(
 
     // --- libbluray 経由 ---
     let protocol_result = {
-        let mut cmd = Command::new(&ffmpeg);
+        let mut cmd = command_with_bundled_path(&ffmpeg);
         cmd.arg("-hide_banner")
             .arg("-y")
             .arg("-playlist")
@@ -759,9 +806,14 @@ pub fn rip_bd_playlist(
             if cancel.load(Ordering::Relaxed) {
                 return Err(err);
             }
+            if err.contains("bd_open() failed") {
+                return Err(format!(
+                    "Blu-ray を開けなかった。\n{err}\nドライブにディスクが入っているか、ドライブを開ける状態か確認して。AACS で保護されているかどうかは、ディスクを開けたあとでないと分からない。"
+                ));
+            }
             if bd::has_aacs(root) {
                 return Err(format!(
-                    "Blu-ray を libbluray で読めなかった。\n{err}\nこのディスクは AACS で保護されているみたい。libaacs と鍵の設定がある環境でだけ読める。"
+                    "Blu-ray を libbluray で読めなかった。\n{err}\nこのディスクは AACS で保護されているみたい。libaacs.dll と KEYDB.cfg（exe と同じフォルダに同梱）が要る。"
                 ));
             }
             // 保護なしなら m2ts 連結で再挑戦する
