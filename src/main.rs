@@ -950,9 +950,23 @@ impl eframe::App for App {
                 card(ui, "ドライブ", |ui| {
                     let labels: Vec<String> =
                         self.drives.iter().map(OpticalDrive::label).collect();
-                    let selected = labels
+                    // ボタン表示は短くする。長いラベルをそのまま出すと、コンボボックスの
+                    // 最小幅がラベル幅まで膨らみ、サイドバー全体を引き伸ばしてしまう。
+                    let selected = self
+                        .drives
                         .get(self.drive_index)
-                        .cloned()
+                        .map(|drive| {
+                            let letter: String =
+                                drive.root.to_string_lossy().chars().take(2).collect();
+                            let name = if drive.volume_name.trim().is_empty() {
+                                "名前なし"
+                            } else {
+                                drive.volume_name.trim()
+                            };
+                            let short: String = name.chars().take(14).collect();
+                            let ellipsis = if name.chars().count() > 14 { "…" } else { "" };
+                            format!("{letter}  {short}{ellipsis}")
+                        })
                         .unwrap_or_else(|| "なし".into());
                     egui::ComboBox::from_id_salt("drive")
                         .selected_text(selected)
