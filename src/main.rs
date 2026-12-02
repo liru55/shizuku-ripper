@@ -702,6 +702,33 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
 
+        // F12: アプリ自身の描画を BMP で保存する (表示確認用)
+        if ctx.input(|input| input.key_pressed(egui::Key::F12)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                egui::UserData::default(),
+            ));
+        }
+        let shot = ctx.input(|input| {
+            input.events.iter().find_map(|event| {
+                if let egui::Event::Screenshot { image, .. } = event {
+                    Some(image.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(image) = shot {
+            let dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let path = dir.join("selfshot.bmp");
+            match save_bmp(&path, &image) {
+                Ok(()) => self.say(format!("自己スクショを保存した: {}", path.display())),
+                Err(err) => self.say(format!("自己スクショの保存に失敗した: {err}")),
+            }
+        }
+
         // ---------- ヘッダー ----------
         egui::TopBottomPanel::top("header")
             .exact_height(66.0)
@@ -1372,6 +1399,47 @@ fn strip_track_prefix(line: &str) -> String {
         s = rest.trim_start_matches(['.', '．', ')', '）', ':', '：', '-', '、', ' ']);
     }
     s.trim().to_string()
+}
+
+/// egui のスクリーンショットを 24bit BMP で保存する。
+fn save_bmp(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), String> {
+    let [w, h] = image.size;
+    if w == 0 || h == 0 {
+        return Err("画像が空だった".into());
+    }
+    let row_bytes = w * 3;
+    let padded_row = (row_bytes + 3) & !3;
+    let data_size = padded_row * h;
+    let file_size = 54 + data_size;
+    let mut out = Vec::with_capacity(file_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(data_size as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for y in (0..h).rev() {
+        let row_start = out.len();
+        for x in 0..w {
+            let pixel = image.pixels[y * w + x];
+            out.push(pixel.b());
+            out.push(pixel.g());
+            out.push(pixel.r());
+        }
+        while out.len() - row_start < padded_row {
+            out.push(0);
+        }
+    }
+    std::fs::write(path, out).map_err(|err| err.to_string())
 }
 
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
