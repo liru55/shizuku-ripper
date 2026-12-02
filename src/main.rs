@@ -357,16 +357,19 @@ impl App {
             }
             for (index, track) in drive.tracks.iter_mut().enumerate() {
                 if let Some(line) = lines.get(index) {
-                    let title = strip_track_prefix(line);
+                    let (title, line_artist) = parse_bulk_line(line);
                     if !title.is_empty() {
                         track.title = Some(title);
                         changed += 1;
+                    }
+                    if let Some(line_artist) = line_artist {
+                        track.artist = Some(line_artist);
                     }
                 }
                 if !album.is_empty() {
                     track.album = Some(album.clone());
                 }
-                if !artist.is_empty() {
+                if !artist.is_empty() && track.artist.is_none() {
                     track.artist = Some(artist.clone());
                 }
             }
@@ -380,6 +383,74 @@ impl App {
         self.bulk_open = false;
         self.say(format!(
             "曲名をまとめて反映した。{changed} 曲分。ファイル名とタグにも使う。"
+        ));
+    }
+
+    /// 一括入力の内容を、フォルダ内の既存ファイルへタグ＋ファイル名として付ける。
+    fn start_folder_tagging(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.apply_bulk_titles();
+        let Some(drive) = self.drives.get(self.drive_index).cloned() else {
+            return;
+        };
+        if drive.media != Media::AudioCd {
+            return;
+        }
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .map(|ext| {
+                                ["flac", "mp3", "m4a", "wav", "ogg", "opus", "aif", "aiff"]
+                                    .contains(&ext.to_ascii_lowercase().as_str())
+                            })
+                            .unwrap_or(false)
+                })
+                .collect(),
+            Err(err) => {
+                self.say(format!("フォルダを読めなかった: {err}"));
+                return;
+            }
+        };
+        files.sort_by_key(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            (number_in_name(&name), name)
+        });
+        if files.is_empty() {
+            self.say("そのフォルダに音声ファイルが無かった。");
+            return;
+        }
+        let total = drive.tracks.len();
+        let pair_count = files.len().min(total);
+        let pairs: Vec<(PathBuf, CdTrack)> = files
+            .into_iter()
+            .zip(drive.tracks.iter().cloned())
+            .collect();
+        let volume = drive.volume_name.clone();
+        self.busy = true;
+        self.progress = 0.0;
+        self.cancel.store(false, Ordering::Relaxed);
+        let tx = self.tx.clone();
+        let cancel = self.cancel.clone();
+        thread::spawn(move || {
+            let result = tag_files(&dir, &volume, pairs, total, &tx, &cancel);
+            let _ = tx.send(Event::Finished(result));
+        });
+        self.say(format!(
+            "{pair_count} 件のファイルにタイトルを付けている。終わったら知らせる。"
         ));
     }
 
@@ -1286,6 +1357,7 @@ impl eframe::App for App {
                     ui.add_space(10.0);
                     let mut do_apply = false;
                     let mut do_close = false;
+                    let mut do_folder = false;
                     egui::Frame::new()
                         .fill(PANEL)
                         .stroke(egui::Stroke::new(1.0_f32, PINK.gamma_multiply(0.4)))
@@ -1300,7 +1372,7 @@ impl eframe::App for App {
                             );
                             ui.label(
                                 egui::RichText::new(
-                                    "1行に1曲ずつ。先頭の番号 (01. など) は自動で外す。空行の曲はそのまま。Webの曲目リストをそのまま貼ってOK。",
+                                    "1行に1曲ずつ。先頭の番号 (01. など) は自動で外す。空行の曲はそのまま。「曲名 - アーティスト (3:09)」の形ならアーティストと時間も読み取る。",
                                 )
                                 .size(11.5)
                                 .color(MUTED),
@@ -1347,9 +1419,20 @@ impl eframe::App for App {
                                 if ui.button("閉じる").clicked() {
                                     do_close = true;
                                 }
+                                if ui
+                                    .button("フォルダ内のファイルに付ける")
+                                    .on_hover_text(
+                                        "取り込み済みのファイルへ、この曲名でタグとファイル名を付ける",
+                                    )
+                                    .clicked()
+                                {
+                                    do_folder = true;
+                                }
                             });
                         });
-                    if do_apply {
+                    if do_folder {
+                        self.start_folder_tagging();
+                    } else if do_apply {
                         self.apply_bulk_titles();
                     } else if do_close {
                         self.bulk_open = false;
@@ -1384,6 +1467,55 @@ impl eframe::App for App {
     }
 }
 
+/// ファイル名の中の最初の整数 (トラック番号の推定用)。
+fn number_in_name(name: &str) -> i64 {
+    let mut current = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            break;
+        }
+    }
+    current.parse().unwrap_or(i64::MAX)
+}
+
+/// フォルダ内のファイルへ、タグ付けとリネームをまとめて行う。
+fn tag_files(
+    dir: &std::path::Path,
+    volume: &str,
+    pairs: Vec<(PathBuf, CdTrack)>,
+    total: usize,
+    tx: &std::sync::mpsc::Sender<Event>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
+    let total_pairs = pairs.len();
+    let count = total_pairs.max(1) as f32;
+    for (index, (source, track)) in pairs.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("タグ付けを止めた。".into());
+        }
+        let ext = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("flac")
+            .to_string();
+        let base = cd_filename(volume, &track);
+        let named = PathBuf::from(&base).with_extension(&ext);
+        let dest = dir.join(named.file_name().unwrap_or_default());
+        let tags = cd_tags(&track, total);
+        rip::retag_file(&source, &dest, &tags)?;
+        if dest != source {
+            let _ = std::fs::remove_file(&source);
+        }
+        let _ = tx.send(Event::Progress(
+            Some(((index + 1) as f32 / count).min(1.0)),
+            format!("タグ付け中 {}/{}", index + 1, total_pairs),
+        ));
+    }
+    Ok(dir.to_path_buf())
+}
+
 /// 一括入力の行頭にある曲番号らしいものを外す ("01." "1)" "トラック3" など)。
 fn strip_track_prefix(line: &str) -> String {
     let mut s = line.trim();
@@ -1399,6 +1531,54 @@ fn strip_track_prefix(line: &str) -> String {
         s = rest.trim_start_matches(['.', '．', ')', '）', ':', '：', '-', '、', ' ']);
     }
     s.trim().to_string()
+}
+
+/// 行末の時間表記 "(3:09)" "（3:09）" " 3:09" を外す。
+fn strip_duration_suffix(text: &str) -> String {
+    let s = text.trim();
+    // "(m:ss)" / "（m:ss）" 形式
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if s.ends_with(close) {
+            if let Some(start) = s.rfind(open) {
+                let inner = &s[start + open.len_utf8()..s.len() - close.len_utf8()];
+                if is_duration_text(inner) {
+                    return s[..start].trim().to_string();
+                }
+            }
+        }
+    }
+    // 末尾の " m:ss" 形式
+    if let Some(space) = s.rfind(' ') {
+        let tail = &s[space + 1..];
+        if is_duration_text(tail) {
+            return s[..space].trim().to_string();
+        }
+    }
+    s.to_string()
+}
+
+fn is_duration_text(text: &str) -> bool {
+    let Some((minutes, seconds)) = text.trim().split_once(':') else {
+        return false;
+    };
+    !minutes.is_empty()
+        && minutes.chars().all(|c| c.is_ascii_digit())
+        && seconds.len() == 2
+        && seconds.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 一括入力の1行を (曲名, アーティスト) に分解する。
+/// "1. 軍艦 - コロムビア男声合唱団 (3:09)" のような形式に対応する。
+fn parse_bulk_line(line: &str) -> (String, Option<String>) {
+    let body = strip_duration_suffix(&strip_track_prefix(line));
+    if let Some((title, artist)) = body.split_once(" - ") {
+        let artist = strip_duration_suffix(artist);
+        let artist = artist.trim().to_string();
+        if !artist.is_empty() {
+            return (title.trim().to_string(), Some(artist));
+        }
+    }
+    (body.trim().to_string(), None)
 }
 
 /// egui のスクリーンショットを 24bit BMP で保存する。
@@ -1908,7 +2088,7 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_track_prefix;
+    use super::{parse_bulk_line, strip_track_prefix};
 
     #[test]
     fn strips_track_numbers() {
@@ -1919,5 +2099,25 @@ mod tests {
         assert_eq!(strip_track_prefix("青い春"), "青い春");
         assert_eq!(strip_track_prefix("  07 青い春  "), "青い春");
         assert_eq!(strip_track_prefix(""), "");
+    }
+
+    #[test]
+    fn parses_bulk_lines_with_artist_and_duration() {
+        assert_eq!(
+            parse_bulk_line("1. 軍艦 - コロムビア男声合唱団 (3:09)"),
+            ("軍艦".to_string(), Some("コロムビア男声合唱団".to_string()))
+        );
+        assert_eq!(
+            parse_bulk_line("11. 戦友 - アイ・ジョージ (6:47)"),
+            ("戦友".to_string(), Some("アイ・ジョージ".to_string()))
+        );
+        assert_eq!(
+            parse_bulk_line("3. 日本海軍 3:26"),
+            ("日本海軍".to_string(), None)
+        );
+        assert_eq!(
+            parse_bulk_line("そのままの曲名"),
+            ("そのままの曲名".to_string(), None)
+        );
     }
 }

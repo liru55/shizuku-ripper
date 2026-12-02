@@ -67,6 +67,46 @@ pub struct MediaTags {
     pub track: String,
 }
 
+/// 既存の音声ファイルにタグだけを付けて dest へ書き出す (音声は無劣化コピー)。
+pub fn retag_file(source: &Path, dest: &Path, tags: &MediaTags) -> Result<(), String> {
+    let ffmpeg = ffmpeg_path()?;
+    let temp;
+    let out_path = if source == dest {
+        temp = dest.with_extension(format!(
+            "retag.{}",
+            dest.extension().and_then(|ext| ext.to_str()).unwrap_or("tmp")
+        ));
+        &temp
+    } else {
+        temp = dest.to_path_buf();
+        &temp
+    };
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-y", "-i"])
+        .arg(source)
+        .args(["-c", "copy"]);
+    add_tags(&mut cmd, tags);
+    cmd.arg(out_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = cmd
+        .status()
+        .map_err(|err| format!("ffmpeg を起動できなかった: {err}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(out_path);
+        return Err(format!(
+            "{} にタグを付けられなかった。",
+            source.display()
+        ));
+    }
+    if source == dest {
+        std::fs::rename(out_path, dest)
+            .map_err(|err| format!("ファイルを置き換えられなかった: {err}"))?;
+    }
+    Ok(())
+}
+
 pub fn add_tags(cmd: &mut Command, tags: &MediaTags) {
     for (key, value) in [
         ("title", tags.title.trim()),
