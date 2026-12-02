@@ -1,0 +1,21 @@
+# ビルド成果物
+/target/
+**/target/
+
+# 配布物・同梱バイナリ（他者のライブラリは配布しない）
+/dist/
+*.zip
+*.7z
+*.rar
+/vendor/*.dll
+
+# バックアップ類
+src.bak-*/
+*.bak-*
+
+# Python の残り
+__pycache__/
+*.pyc
+
+# テスト用に作ったダミーディスク等
+/test_bd/
