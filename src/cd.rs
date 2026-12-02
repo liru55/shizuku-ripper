@@ -388,6 +388,46 @@ fn lookup_gnudb(tracks: &mut [CdTrack], log: &mut Vec<String>) -> Option<String>
     }
 }
 
+/// CDスタブ (簡易登録データ) の曲名を反映する。反映できたら true。
+fn apply_cdstub(tracks: &mut [CdTrack], stub: &serde_json::Value) -> bool {
+    let stub_tracks = match stub.get("tracks").and_then(|value| value.as_array()) {
+        Some(list) if list.len() == tracks.len() => list.clone(),
+        _ => return false,
+    };
+    let album = stub
+        .get("title")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+    let artist = stub
+        .get("artist")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut any = false;
+    for (track, stub_track) in tracks.iter_mut().zip(stub_tracks.iter()) {
+        if let Some(title) = stub_track.get("title").and_then(|value| value.as_str()) {
+            if !title.trim().is_empty() {
+                track.title = Some(title.trim().to_string());
+                any = true;
+            }
+        }
+        let track_artist = stub_track
+            .get("artist")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| (!artist.is_empty()).then(|| artist.clone()));
+        if track.artist.is_none() {
+            track.artist = track_artist;
+        }
+        if track.album.is_none() && !album.is_empty() {
+            track.album = Some(album.clone());
+        }
+    }
+    any
+}
+
 fn apply_release(tracks: &mut [CdTrack], release: &serde_json::Value, disc_id: Option<&str>) {
     let album = release
         .get("title")
@@ -503,6 +543,13 @@ fn lookup_musicbrainz(tracks: &mut [CdTrack], log: &mut Vec<String>) -> Option<S
         log.push("MusicBrainz: Disc IDで検索中。".to_string());
         match musicbrainz_get(&url) {
             Ok(json) => {
+                if let Some(stub) = json.get("cdstub").cloned() {
+                    log.push("MusicBrainz: リリースは無いけど CDスタブが見つかった。".to_string());
+                    if apply_cdstub(tracks, &stub) {
+                        log.push("MusicBrainz: CDスタブの曲名を反映した。".to_string());
+                        return Some("MusicBrainz のCDスタブで曲名を取得".to_string());
+                    }
+                }
                 let releases = json
                     .get("releases")
                     .and_then(|value| value.as_array())
@@ -756,6 +803,36 @@ mod tests {
     }
 
     #[test]
+    fn applies_cdstub_titles() {
+        let mut tracks = Vec::new();
+        for index in 0..2u8 {
+            tracks.push(CdTrack {
+                number: index + 1,
+                start_sec: 0.0,
+                duration_sec: 100.0,
+                title: None,
+                artist: None,
+                album: None,
+                lba: 150,
+                leadout: 33_750,
+            });
+        }
+        let stub = serde_json::json!({
+            "artist": "合唱団",
+            "title": "歌のアルバム",
+            "tracks": [
+                {"title": "一曲目"},
+                {"title": "二曲目", "artist": "ソロ"}
+            ]
+        });
+        assert!(apply_cdstub(&mut tracks, &stub));
+        assert_eq!(tracks[0].title.as_deref(), Some("一曲目"));
+        assert_eq!(tracks[0].artist.as_deref(), Some("合唱団"));
+        assert_eq!(tracks[1].artist.as_deref(), Some("ソロ"));
+        assert_eq!(tracks[1].album.as_deref(), Some("歌のアルバム"));
+    }
+
+    #[test]
     fn parses_two_audio_tracks() {
         let mut toc = vec![0u8; 4 + 8 * 3];
         toc[2] = 1;
@@ -915,11 +992,21 @@ pub fn seed_html(tracks: &[CdTrack], album: &str, artist: &str) -> String {
     format!(
         "<!DOCTYPE html>\n<html lang=\"ja\"><head><meta charset=\"utf-8\">\
 <title>MusicBrainz へ登録 - しずくリッパー</title></head>\n\
-<body style=\"background:#05060f;color:#e8f6ff;font-family:sans-serif;text-align:center;padding-top:15%\">\n\
-<p>MusicBrainz のリリース追加画面へ進みます。</p>\n\
+<body style=\"background:#05060f;color:#e8f6ff;font-family:sans-serif;padding:8% 12%\" onload=\"document.getElementById('seed').submit()\">\n\
+<p style=\"text-align:center\">MusicBrainz のリリース追加画面へ進みます。そのまま待ってね。</p>\n\
+<div style=\"max-width:560px;margin:24px auto;line-height:1.9;font-size:14px\">\n\
+<p>MusicBrainz側でやることはこれだけ:</p>\n\
+<ol>\n\
+<li>ログインする（まだなら右上から）。</li>\n\
+<li>確認画面が出たら、内容を見てそのまま進める。</li>\n\
+<li>Recordings のタブは、新規作成のままでOK。</li>\n\
+<li>最後の Edit Note タブで、ノートが入っているのを確認して Enter edit を押す。</li>\n\
+<li>登録できたら、このCDの Disc ID は後からでも紐付けられる（アプリの「Disc IDを紐付ける」ボタン）。</li>\n\
+</ol>\n\
+</div>\n\
 <form id=\"seed\" method=\"post\" action=\"https://musicbrainz.org/release/add\" accept-charset=\"UTF-8\">\n\
 {fields}\
-<button type=\"submit\" style=\"background:#ff7ad9;border:none;border-radius:10px;padding:12px 28px;font-size:16px;cursor:pointer\">MusicBrainzで開く</button>\n\
+<p style=\"text-align:center\"><button type=\"submit\" style=\"background:#ff7ad9;border:none;border-radius:10px;padding:12px 28px;font-size:16px;cursor:pointer\">自動で進まないときはここを押す</button></p>\n\
 </form>\n</body></html>\n"
     )
 }

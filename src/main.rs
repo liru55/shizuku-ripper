@@ -1018,7 +1018,7 @@ impl eframe::App for App {
                             } else {
                                 ui.label(
                                     egui::RichText::new(
-                                        "MusicBrainzに無かった。登録すると次から自動で曲名が付く。",
+                                        "MusicBrainzに無かった。登録すると次から自動で曲名が付く。先に下の「曲名をまとめて入力」で曲名を入れておくと、下書きにそのまま入る。",
                                     )
                                     .size(12.5)
                                     .color(MUTED),
@@ -1028,27 +1028,12 @@ impl eframe::App for App {
                                     .add_sized(
                                         [ui.available_width(), 34.0],
                                         egui::Button::new(
-                                            egui::RichText::new("MusicBrainzに登録する")
+                                            egui::RichText::new("新規リリースの下書きを開く")
                                                 .strong()
                                                 .color(egui::Color32::from_rgb(0x2a, 0x08, 0x20)),
                                         )
                                         .fill(PINK)
                                         .corner_radius(10),
-                                    )
-                                    .clicked()
-                                {
-                                    if let Some(url) = cd::attach_url(&tracks) {
-                                        open_url(&url);
-                                        self.say(
-                                            "ブラウザでMusicBrainzを開いた。ログインして、既存リリースへの紐付けか新規リリース登録を進めてね。",
-                                        );
-                                    }
-                                }
-                                ui.add_space(6.0);
-                                if ui
-                                    .add_sized(
-                                        [ui.available_width(), 32.0],
-                                        egui::Button::new("新規リリースの下書きを開く"),
                                     )
                                     .clicked()
                                 {
@@ -1060,7 +1045,7 @@ impl eframe::App for App {
                                         Ok(()) => {
                                             open_url(&path.display().to_string());
                                             self.say(
-                                                "新規リリースの下書きを開いた。内容を確認してから送信してね。",
+                                                "新規リリースの下書きを開いた。開いたページの手順どおりに進めれば登録できる。",
                                             );
                                         }
                                         Err(err) => {
@@ -1068,6 +1053,28 @@ impl eframe::App for App {
                                         }
                                     }
                                 }
+                                ui.add_space(6.0);
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 32.0],
+                                        egui::Button::new("Disc IDを紐付ける / 登録する"),
+                                    )
+                                    .clicked()
+                                {
+                                    if let Some(url) = cd::attach_url(&tracks) {
+                                        open_url(&url);
+                                        self.say(
+                                            "ブラウザでMusicBrainzを開いた。既存リリースへの紐付けか、新規リリース登録を進めてね。",
+                                        );
+                                    }
+                                }
+                                ui.label(
+                                    egui::RichText::new(
+                                        "既存のリリースに Disc ID だけ付けたいときはこちら。",
+                                    )
+                                    .size(11.5)
+                                    .color(MUTED),
+                                );
                             }
                             ui.add_space(8.0);
                             ui.separator();
