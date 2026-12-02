@@ -19,6 +19,7 @@ pub struct OpticalDrive {
     pub model: String,
     pub media: Media,
     pub tracks: Vec<CdTrack>,
+    pub cd_note: Option<String>,
 }
 
 impl OpticalDrive {
@@ -121,21 +122,24 @@ fn parse_drives(raw: &str) -> Result<Vec<OpticalDrive>, String> {
                 model: model.to_string(),
                 media: Media::Empty,
                 tracks: Vec::new(),
+                cd_note: None,
             });
             continue;
         }
         let root = PathBuf::from(format!("{letter}\\"));
-        let (media, tracks) = if dvd {
-            (Media::Dvd, Vec::new())
+        let (media, tracks, cd_note) = if dvd {
+            (Media::Dvd, Vec::new(), None)
         } else if bd {
-            (Media::Bluray, Vec::new())
+            (Media::Bluray, Vec::new(), None)
         } else if !loaded {
-            (Media::Empty, Vec::new())
+            (Media::Empty, Vec::new(), None)
         } else {
             match cd::read_audio_tracks(&root) {
-                Ok(tracks) if !tracks.is_empty() => (Media::AudioCd, tracks),
-                _ if cd::has_files(&root) => (Media::Data, Vec::new()),
-                _ => (Media::Empty, Vec::new()),
+                Ok(info) if !info.tracks.is_empty() => {
+                    (Media::AudioCd, info.tracks, info.source_note)
+                }
+                _ if cd::has_files(&root) => (Media::Data, Vec::new(), None),
+                _ => (Media::Empty, Vec::new(), None),
             }
         };
         drives.push(OpticalDrive {
@@ -144,6 +148,7 @@ fn parse_drives(raw: &str) -> Result<Vec<OpticalDrive>, String> {
             model: model.to_string(),
             media,
             tracks,
+            cd_note,
         });
     }
     Ok(drives)

@@ -194,7 +194,13 @@ impl App {
             Media::AudioCd => {
                 self.titles = drive.tracks.iter().cloned().map(Row::Cd).collect();
                 self.focus(if self.titles.is_empty() { None } else { Some(0) });
-                self.say(format!("音楽CD。{} 曲ある。", drive.tracks.len()));
+                let mut note = format!("音楽CD。{} 曲ある。", drive.tracks.len());
+                if let Some(source) = &drive.cd_note {
+                    note.push_str(&format!(" {source}。"));
+                } else if drive.tracks.iter().all(|track| track.title.is_none()) {
+                    note.push_str(" 曲名は見つからなかった。");
+                }
+                self.say(note);
                 return;
             }
             Media::Data => {
@@ -586,150 +592,455 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("♡")
-                        .size(26.0)
-                        .strong()
-                        .color(PINK),
+
+        // ---------- ヘッダー ----------
+        egui::TopBottomPanel::top("header")
+            .exact_height(66.0)
+            .frame(egui::Frame::new())
+            .show(ctx, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                let painter = ui.painter_at(rect);
+                // 横グラデーション (濃紺 -> ピンク寄り)
+                let strips = 32;
+                for i in 0..strips {
+                    let t0 = i as f32 / strips as f32;
+                    let t1 = (i + 1) as f32 / strips as f32;
+                    let color = lerp_color(DEEP, egui::Color32::from_rgb(0x2a, 0x0f, 0x26), t0);
+                    let strip = egui::Rect::from_min_max(
+                        egui::pos2(
+                            rect.left() + rect.width() * t0,
+                            rect.top(),
+                        ),
+                        egui::pos2(rect.left() + rect.width() * t1 + 1.0, rect.bottom()),
+                    );
+                    painter.rect_filled(strip, 0.0, color);
+                }
+                // 下端のレース風ドット
+                let mut x = rect.left() + 8.0;
+                let mut pink_dot = true;
+                while x < rect.right() - 4.0 {
+                    painter.circle_filled(
+                        egui::pos2(x, rect.bottom() - 4.0),
+                        1.6,
+                        if pink_dot { PINK } else { CYAN },
+                    );
+                    pink_dot = !pink_dot;
+                    x += 14.0;
+                }
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.bottom() - 0.5),
+                        egui::pos2(rect.right(), rect.bottom() - 0.5),
+                    ],
+                    egui::Stroke::new(1.0_f32, CYAN.gamma_multiply(0.5)),
                 );
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new("しずくリッパー")
-                            .size(22.0)
-                            .strong()
-                            .color(PINK),
-                    );
-                    ui.label(
-                        egui::RichText::new("✧ DVD ・ Blu-ray ・ CD を、かわいく取り込む ✧")
-                            .size(12.0)
-                            .color(CYAN),
-                    );
+
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(9.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("♡").size(24.0).strong().color(PINK));
+                            ui.label(
+                                egui::RichText::new("しずくリッパー")
+                                    .size(23.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(0xf5, 0xfb, 0xff)),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new("DVD ・ Blu-ray ・ CD を、かわいく取り込む")
+                                .size(11.5)
+                                .color(CYAN),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(14.0);
+                        if let Some(drive) = self.drives.get(self.drive_index) {
+                            let badge = match drive.media {
+                                Media::Dvd => "DVD-Video",
+                                Media::Bluray => "Blu-ray",
+                                Media::AudioCd => "音楽CD",
+                                Media::Data => "データ",
+                                Media::Empty => "ディスクなし",
+                            };
+                            let label = egui::RichText::new(format!(" {badge} "))
+                                .size(12.5)
+                                .strong()
+                                .color(DEEP);
+                            ui.add(
+                                egui::Button::new(label)
+                                    .fill(CYAN)
+                                    .corner_radius(10)
+                                    .sense(egui::Sense::hover()),
+                            );
+                        }
+                    });
                 });
             });
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("ドライブ");
-                let labels: Vec<String> = self.drives.iter().map(OpticalDrive::label).collect();
-                let selected = labels
-                    .get(self.drive_index)
-                    .cloned()
-                    .unwrap_or_else(|| "なし".into());
-                egui::ComboBox::from_id_salt("drive")
-                    .selected_text(selected)
-                    .width(ui.available_width() - 300.0)
-                    .show_ui(ui, |ui| {
-                        for (index, label) in labels.iter().enumerate() {
-                            if ui.selectable_label(self.drive_index == index, label).clicked() {
-                                self.drive_index = index;
-                                self.spawn_titles();
+
+        // ---------- ステータスバー ----------
+        egui::TopBottomPanel::bottom("statusbar")
+            .exact_height(40.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, CYAN.gamma_multiply(0.35))),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    let dot_color = if self.busy { PINK } else { CYAN };
+                    let (dot_rect, _) = ui
+                        .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
+                    ui.label(
+                        egui::RichText::new(&self.status)
+                            .size(13.0)
+                            .color(egui::Color32::from_rgb(0xe8, 0xf6, 0xff)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(format!("{}%", (self.progress * 100.0) as i32))
+                                .size(12.5)
+                                .color(PINK),
+                        );
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(200.0, 10.0),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter_at(bar_rect);
+                        painter.rect_filled(bar_rect, 5.0, CARD);
+                        if self.progress > 0.0 {
+                            let filled = egui::Rect::from_min_max(
+                                bar_rect.min,
+                                egui::pos2(
+                                    bar_rect.left() + bar_rect.width() * self.progress.min(1.0),
+                                    bar_rect.bottom(),
+                                ),
+                            );
+                            painter.rect_filled(filled, 5.0, PINK);
+                        }
+                    });
+                });
+            });
+
+        // ---------- サイドバー ----------
+        egui::SidePanel::left("side")
+            .exact_width(318.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(DEEP)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                card(ui, "ドライブ", |ui| {
+                    let labels: Vec<String> =
+                        self.drives.iter().map(OpticalDrive::label).collect();
+                    let selected = labels
+                        .get(self.drive_index)
+                        .cloned()
+                        .unwrap_or_else(|| "なし".into());
+                    egui::ComboBox::from_id_salt("drive")
+                        .selected_text(selected)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for (index, label) in labels.iter().enumerate() {
+                                if ui
+                                    .selectable_label(self.drive_index == index, label)
+                                    .clicked()
+                                {
+                                    self.drive_index = index;
+                                    self.spawn_titles();
+                                }
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.columns(2, |cols| {
+                        if cols[0]
+                            .add_sized(
+                                [cols[0].available_width(), 30.0],
+                                egui::Button::new("再読み込み"),
+                            )
+                            .clicked()
+                            && !self.busy
+                        {
+                            self.status = "ドライブを探している。".into();
+                            self.spawn_drives();
+                        }
+                        if cols[1]
+                            .add_sized(
+                                [cols[1].available_width(), 30.0],
+                                egui::Button::new("フォルダから開く"),
+                            )
+                            .clicked()
+                            && !self.busy
+                        {
+                            self.open_folder();
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                card(ui, "保存先", |ui| {
+                    ui.label(egui::RichText::new("フォルダ").size(12.0).color(MUTED));
+                    ui.horizontal(|ui| {
+                        let width = ui.available_width() - 62.0;
+                        ui.add(egui::TextEdit::singleline(&mut self.out_dir).desired_width(width));
+                        if ui.button("参照").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.out_dir = dir.display().to_string();
                             }
                         }
                     });
-                if ui.button("再読み込み").clicked() && !self.busy {
-                    self.status = "ドライブを探している。".into();
-                    self.spawn_drives();
-                }
-                if ui.button("フォルダから開く").clicked() && !self.busy {
-                    self.open_folder();
-                }
-            });
-
-            ui.add_space(8.0);
-            ui.columns(2, |cols| {
-                cols[0].label(egui::RichText::new("タイトル ♡").strong().color(PINK));
-                let labels: Vec<String> = self.titles.iter().map(Row::label).collect();
-                egui::ScrollArea::vertical().max_height(240.0).show(&mut cols[0], |ui| {
-                    for (index, label) in labels.iter().enumerate() {
-                        let response = ui.selectable_label(self.picked.contains(&index), label);
-                        if response.clicked() {
-                            let (ctrl, shift) = ui.input(|input| {
-                                (
-                                    input.modifiers.command || input.modifiers.ctrl,
-                                    input.modifiers.shift,
-                                )
-                            });
-                            self.toggle_pick(index, ctrl, shift);
-                        }
-                    }
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("ファイル名").size(12.0).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.out_name)
+                            .desired_width(f32::INFINITY),
+                    );
                 });
 
-                cols[1].label(egui::RichText::new("保存先 ♡").strong().color(PINK));
-                cols[1].horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.out_dir).desired_width(220.0));
-                    if ui.button("参照").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.out_dir = dir.display().to_string();
+                ui.add_space(10.0);
+                card(ui, "書き出し", |ui| {
+                    let media = self.drives.get(self.drive_index).map(|drive| drive.media);
+                    if media == Some(Media::AudioCd) {
+                        ui.label("音楽CDはロスレス（FLAC）で書き出す。");
+                        ui.add_space(4.0);
+                    } else if media != Some(Media::Data) && media != Some(Media::Empty) {
+                        if ui
+                            .radio_value(&mut self.transcode, false, "そのままコピー（速い・画質そのまま）")
+                            .changed()
+                        {
+                            self.fill_name();
                         }
+                        if ui
+                            .radio_value(&mut self.transcode, true, "H.264 に圧縮（遅い・容量が小さい）")
+                            .changed()
+                        {
+                            self.fill_name();
+                        }
+                        ui.add_space(4.0);
                     }
-                });
-                cols[1].add_space(8.0);
-                cols[1].label("ファイル名");
-                cols[1].add(egui::TextEdit::singleline(&mut self.out_name).desired_width(f32::INFINITY));
-                cols[1].add_space(8.0);
-                let media = self.drives.get(self.drive_index).map(|drive| drive.media);
-                if media == Some(Media::AudioCd) {
-                    cols[1].label("音楽CDはロスレス（FLAC）で書き出す。");
-                } else if media != Some(Media::Data) {
-                    if cols[1]
-                        .radio_value(&mut self.transcode, false, "そのままコピー（速い・画質そのまま）")
-                        .changed()
-                    {
-                        self.fill_name();
-                    }
-                    if cols[1]
-                        .radio_value(&mut self.transcode, true, "H.264 に圧縮（遅い・容量が小さい）")
-                        .changed()
-                    {
-                        self.fill_name();
-                    }
-                }
-                cols[1].add_space(8.0);
-                cols[1].horizontal(|ui| {
                     ui.add_enabled_ui(!self.busy, |ui| {
-                        if ui.button("選んだものを書き出す").clicked() {
+                        let main_button = egui::Button::new(
+                            egui::RichText::new("♡ 選んだものを書き出す")
+                                .size(15.5)
+                                .strong()
+                                .color(egui::Color32::from_rgb(0x2a, 0x08, 0x20)),
+                        )
+                        .fill(PINK)
+                        .corner_radius(11);
+                        if ui
+                            .add_sized([ui.available_width(), 42.0], main_button)
+                            .clicked()
+                        {
                             self.start_rip();
                         }
+                        ui.add_space(6.0);
                         let all_label = if media == Some(Media::AudioCd) {
-                            "全トラック"
+                            "全トラックを書き出す"
                         } else {
-                            "全チャプター"
+                            "全チャプターを書き出す"
                         };
-                        if ui.button(all_label).clicked() {
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 32.0],
+                                egui::Button::new(all_label),
+                            )
+                            .clicked()
+                        {
                             self.start_all_chapters();
                         }
                     });
-                    ui.add_enabled_ui(self.busy, |ui| {
-                        if ui.button("止める").clicked() {
+                    if self.busy {
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 32.0],
+                                egui::Button::new(
+                                    egui::RichText::new("止める").color(PINK),
+                                ),
+                            )
+                            .clicked()
+                        {
                             self.cancel.store(true, Ordering::Relaxed);
                             self.status = "止めている。".into();
                         }
-                    });
+                    }
                 });
-                cols[1].add_space(8.0);
-                cols[1].add(
-                    egui::ProgressBar::new(self.progress)
-                        .show_percentage()
-                        .fill(PINK),
-                );
-                cols[1].label(&self.status);
             });
 
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new("ログ ♡").strong().color(PINK));
-            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.log)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(6)
-                        .interactive(false),
-                );
+        // ---------- メイン ----------
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(DEEP)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("タイトル").size(16.0).strong().color(PINK));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} 件 / {} 件選択中",
+                            self.titles.len(),
+                            self.picked.len()
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("Ctrl で複数 ・ Shift で範囲")
+                                .size(11.5)
+                                .color(MUTED),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+
+                let list_height = (ui.available_height() - 132.0).max(120.0);
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, CYAN.gamma_multiply(0.35)))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(list_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if self.titles.is_empty() {
+                                    ui.add_space(18.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("♡")
+                                                .size(26.0)
+                                                .color(PINK),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "ディスクを入れるか、フォルダから開いてね",
+                                            )
+                                            .color(MUTED),
+                                        );
+                                    });
+                                    ui.add_space(18.0);
+                                }
+                                let mut clicked = None;
+                                for (index, row) in self.titles.iter().enumerate() {
+                                    let selected = self.picked.contains(&index);
+                                    let is_parent = matches!(
+                                        row,
+                                        Row::Dvd(_) | Row::Bd(_) | Row::Cd(_) | Row::Data
+                                    );
+                                    let height = if is_parent { 34.0 } else { 27.0 };
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), height),
+                                        egui::Sense::click(),
+                                    );
+                                    let painter = ui.painter_at(rect);
+                                    if selected {
+                                        painter.rect_filled(rect, 8.0, PINK_DARK);
+                                        painter.rect_filled(
+                                            egui::Rect::from_min_max(
+                                                rect.min,
+                                                egui::pos2(rect.left() + 3.5, rect.bottom()),
+                                            ),
+                                            2.0,
+                                            PINK,
+                                        );
+                                    } else if response.hovered() {
+                                        painter.rect_filled(
+                                            rect,
+                                            8.0,
+                                            egui::Color32::from_rgb(0x16, 0x1a, 0x36),
+                                        );
+                                    }
+                                    let text_color = if is_parent {
+                                        egui::Color32::from_rgb(0xf2, 0xf9, 0xff)
+                                    } else {
+                                        MUTED
+                                    };
+                                    let font = egui::FontId::proportional(if is_parent {
+                                        14.5
+                                    } else {
+                                        13.0
+                                    });
+                                    painter.text(
+                                        egui::pos2(
+                                            rect.left() + if is_parent { 14.0 } else { 30.0 },
+                                            rect.center().y,
+                                        ),
+                                        egui::Align2::LEFT_CENTER,
+                                        row.label(),
+                                        font,
+                                        text_color,
+                                    );
+                                    if response.clicked() {
+                                        clicked = Some(index);
+                                    }
+                                    ui.add_space(2.0);
+                                }
+                                if let Some(index) = clicked {
+                                    let (ctrl, shift) = ui.input(|input| {
+                                        (
+                                            input.modifiers.command || input.modifiers.ctrl,
+                                            input.modifiers.shift,
+                                        )
+                                    });
+                                    self.toggle_pick(index, ctrl, shift);
+                                }
+                            });
+                    });
+
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("ログ").size(14.0).strong().color(PINK));
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, CYAN.gamma_multiply(0.35)))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(96.0)
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&self.log)
+                                            .font(egui::FontId::monospace(12.0))
+                                            .color(MUTED),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
+                    });
             });
-        });
     }
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t) as u8 };
+    egui::Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+fn card(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(egui::Stroke::new(1.0_f32, CYAN.gamma_multiply(0.35)))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(title).size(14.5).strong().color(PINK));
+            ui.add_space(6.0);
+            contents(ui);
+        });
 }
 
 fn detect_disc_folder(picked: &std::path::Path) -> Option<OpticalDrive> {
@@ -760,6 +1071,7 @@ fn detect_disc_folder(picked: &std::path::Path) -> Option<OpticalDrive> {
         model: "フォルダから".into(),
         media,
         tracks: Vec::new(),
+        cd_note: None,
     })
 }
 
@@ -1083,6 +1395,11 @@ fn rip_all_tracks(
 
 const PINK: egui::Color32 = egui::Color32::from_rgb(0xff, 0x7a, 0xd9);
 const CYAN: egui::Color32 = egui::Color32::from_rgb(0x22, 0xd3, 0xee);
+const DEEP: egui::Color32 = egui::Color32::from_rgb(0x05, 0x06, 0x0f);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(0x0a, 0x0c, 0x1d);
+const CARD: egui::Color32 = egui::Color32::from_rgb(0x10, 0x14, 0x2b);
+const PINK_DARK: egui::Color32 = egui::Color32::from_rgb(0x33, 0x10, 0x2b);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(0x9a, 0xb3, 0xc8);
 
 fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
