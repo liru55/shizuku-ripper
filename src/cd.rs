@@ -877,9 +877,9 @@ mod tests {
             });
         }
         let source = disc_id_source(&tracks).expect("source");
-        // 先頭01・最終03 + リードアウト(50625=0xC5E1) が先頭オフセット。
+        // 先頭01・最終03 + リードアウト(50625=0xC5C1) が先頭オフセット。
         // オフセットは絶対フレーム数のまま (150 を足さない)。
-        assert!(source.starts_with("01030000C5E1"));
+        assert!(source.starts_with("01030000C5C1"));
         assert_eq!(source.len(), 4 + 100 * 8);
         let id = musicbrainz_disc_id(&tracks).expect("disc id");
         assert_eq!(id.len(), 28);
