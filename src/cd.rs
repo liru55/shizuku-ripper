@@ -208,7 +208,10 @@ fn apply_cdtext(tracks: &mut [CdTrack], raw: &[u8]) {
 
 /// MusicBrainz の Disc ID を作るための元文字列。
 /// 先頭トラック番号・最終トラック番号 (各2桁16進) + 100個のオフセット (各8桁16進)。
-/// オフセットは LBA + 150 (2秒のプリギャップ)、[0] はリードアウト。
+/// [0] はリードアウト、[1..] は各トラックの開始オフセット。
+/// ここで使う `lba` / `leadout` は TOC の MSF をフレーム数に換算した絶対値
+/// (1曲目は 0:02:00 = 150 フレームから始まる) で、MusicBrainz の求める
+/// オフセットはそのままこの値。150 を足してはいけない (二重計算になる)。
 fn disc_id_source(tracks: &[CdTrack]) -> Option<String> {
     let first = tracks.first()?;
     if first.leadout == 0 || tracks.is_empty() {
@@ -216,11 +219,11 @@ fn disc_id_source(tracks: &[CdTrack]) -> Option<String> {
     }
     let mut source = format!("{:02X}{:02X}", tracks.first()?.number, tracks.last()?.number);
     let mut offsets = vec![0u32; 100];
-    offsets[0] = first.leadout + 150;
+    offsets[0] = first.leadout;
     for track in tracks {
         let index = track.number as usize;
         if index < 100 {
-            offsets[index] = track.lba + 150;
+            offsets[index] = track.lba;
         }
     }
     for offset in offsets {
@@ -229,7 +232,8 @@ fn disc_id_source(tracks: &[CdTrack]) -> Option<String> {
     Some(source)
 }
 
-/// MusicBrainz Disc ID (SHA-1 を MusicBrainz 方式の Base64 にしたもの)
+/// MusicBrainz Disc ID (SHA-1 を MusicBrainz 方式の Base64 にしたもの)。
+/// MusicBrainz の Base64 は独自の末尾3文字を使う: '+' → '.'、'/' → '_'、'=' → '-'。
 pub fn musicbrainz_disc_id(tracks: &[CdTrack]) -> Option<String> {
     use base64::Engine;
     use sha1::Digest;
@@ -238,9 +242,9 @@ pub fn musicbrainz_disc_id(tracks: &[CdTrack]) -> Option<String> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(digest);
     Some(
         encoded
-            .replace('+', "-")
-            .replace('/', ".")
-            .replace('=', "_"),
+            .replace('+', ".")
+            .replace('/', "_")
+            .replace('=', "-"),
     )
 }
 
@@ -873,8 +877,9 @@ mod tests {
             });
         }
         let source = disc_id_source(&tracks).expect("source");
-        // 先頭01・最終03 + リードアウト(50625+150=50775=0xC657) が先頭オフセット
-        assert!(source.starts_with("01030000C657"));
+        // 先頭01・最終03 + リードアウト(50625=0xC5E1) が先頭オフセット。
+        // オフセットは絶対フレーム数のまま (150 を足さない)。
+        assert!(source.starts_with("01030000C5E1"));
         assert_eq!(source.len(), 4 + 100 * 8);
         let id = musicbrainz_disc_id(&tracks).expect("disc id");
         assert_eq!(id.len(), 28);
@@ -883,6 +888,35 @@ mod tests {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_')));
         // 決定的であること
         assert_eq!(id, musicbrainz_disc_id(&tracks).unwrap());
+    }
+
+    #[test]
+    fn musicbrainz_disc_id_matches_registered_gunka_disc_1() {
+        // 軍歌大全集 Disc 1 (21曲) の実 TOC。MusicBrainz に登録済みの
+        // Disc ID X7wLrtisg_kN4sROHvsO.qGWbz4- と一致すること。
+        // オフセットは MusicBrainz API (ws/2/discid) が返す値そのまま。
+        let offsets = [
+            150u32, 14_339, 31_896, 47_329, 63_822, 74_377, 90_832, 99_867, 111_797, 126_518,
+            146_149, 176_694, 192_045, 206_046, 221_114, 232_444, 253_352, 265_880, 276_496,
+            290_528, 306_597,
+        ];
+        let mut tracks = Vec::new();
+        for (index, lba) in offsets.iter().enumerate() {
+            tracks.push(CdTrack {
+                number: (index + 1) as u8,
+                start_sec: 0.0,
+                duration_sec: 0.0,
+                title: None,
+                artist: None,
+                album: None,
+                lba: *lba,
+                leadout: 319_108,
+            });
+        }
+        assert_eq!(
+            musicbrainz_disc_id(&tracks).as_deref(),
+            Some("X7wLrtisg_kN4sROHvsO.qGWbz4-")
+        );
     }
 
     #[test]
